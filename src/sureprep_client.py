@@ -1,0 +1,510 @@
+"""
+SurePrep V7 API client.
+
+Endpoints (from the V7 Swagger page, apistage.sureprep.com):
+  POST /V7/Authenticate/GetToken         JSON {ClientID, ClientSecret} -> {token, tokenExpiry}
+  POST /V7/Binder/CreateBinder           JSON engagement body          -> int32 binder ID
+  POST /V7/Binder/UploadBinderDocuments  query flags + multipart "file" -> [{name, message, size}]
+  POST /V7/Binder/SubmitBinder           JSON {Binder_Id, IsProcessedByAdditive, IsInHouseProcess}
+Errors (400): {BinderID, ErrorCode, ErrorDesc} as JSON, or the same fields as XML.
+Auth: "Authorization: Bearer <token>" on every call except GetToken.
+
+Behaviour:
+  * one pooled httpx client, token refreshed automatically before expiry
+  * one automatic re-authentication on HTTP 401
+  * retries with exponential backoff on network errors and 408/429/5xx
+  * tokens, secrets and SSNs are never written to the log
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import mimetypes
+import re
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Callable, Dict, Optional, Tuple
+
+import httpx
+
+from config import Settings
+from credentials import ClientCredentials
+from error_codes import RETRIABLE_HTTP_STATUSES, describe
+from tls import ssl_context
+
+logger = logging.getLogger(__name__)
+
+CONTENT_TYPES = {
+    ".pdf": "application/pdf",
+    ".xls": "application/vnd.ms-excel",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".xlsm": "application/vnd.ms-excel.sheet.macroEnabled.12",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".xml": "application/xml",
+}
+
+DEFAULT_TOKEN_LIFETIME = timedelta(minutes=55)  # used only if tokenExpiry is missing
+
+# Failures where the request provably never reached the server - the only ones
+# retried, because CreateBinder / Upload / Submit are not idempotent.
+NOT_SENT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+
+
+@dataclass
+class ApiResult:
+    success: bool
+    data: Any = None
+    error_code: Optional[str] = None
+    error_desc: Optional[str] = None
+    http_status: Optional[int] = None
+    details: Dict[str, Any] = field(default_factory=dict)
+    # True when the request may have reached SurePrep but no answer came back
+    # (e.g. read timeout). The call is NOT retried; check FileRoom.
+    outcome_unknown: bool = False
+
+    @property
+    def message(self) -> str:
+        if self.success:
+            return "OK"
+        return describe(self.error_code, self.error_desc, self.http_status)
+
+
+class AuthenticationError(RuntimeError):
+    pass
+
+
+def _ci_get(data: Dict[str, Any], *names: str) -> Any:
+    """Case-insensitive dict lookup."""
+    lowered = {str(k).lower(): v for k, v in data.items()}
+    for name in names:
+        if name.lower() in lowered:
+            return lowered[name.lower()]
+    return None
+
+
+def _parse_expiry(value: Any) -> Optional[datetime]:
+    if not value:
+        return None
+    text = str(value).strip()
+    try:
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def parse_error(response: httpx.Response) -> Tuple[Optional[str], Optional[str]]:
+    """Extract (ErrorCode, ErrorDesc) from a JSON, XML or plain-text body."""
+    text = response.text or ""
+    try:
+        data = response.json()
+    except (json.JSONDecodeError, ValueError):
+        data = None
+    if isinstance(data, list) and data and isinstance(data[0], dict):
+        data = data[0]
+    if isinstance(data, dict):
+        code = _ci_get(data, "ErrorCode", "errorCode", "code")
+        desc = _ci_get(data, "ErrorDesc", "errorMessage", "Message", "message")
+        return (str(code) if code not in (None, "") else None, str(desc) if desc else (text or None))
+    code_m = re.search(r"<ErrorCode>(.*?)</ErrorCode>", text, re.S)
+    desc_m = re.search(r"<ErrorDesc>(.*?)</ErrorDesc>", text, re.S)
+    if code_m or desc_m:
+        return (code_m.group(1).strip() if code_m else None, desc_m.group(1).strip() if desc_m else None)
+    return None, text.strip() or response.reason_phrase
+
+
+def _body_has_error(data: Any) -> bool:
+    if isinstance(data, list) and data and isinstance(data[0], dict):
+        data = data[0]
+    if not isinstance(data, dict):
+        return False
+    code = _ci_get(data, "ErrorCode")
+    return code not in (None, "", "0", 0)
+
+
+class SurePrepV7Client:
+    def __init__(
+        self,
+        settings: Settings,
+        credentials_provider: Callable[[], Optional[ClientCredentials]],
+        transport: Optional[httpx.AsyncBaseTransport] = None,
+        sleep: Callable[[float], Any] = asyncio.sleep,
+    ) -> None:
+        self.settings = settings
+        self._credentials_provider = credentials_provider
+        self._transport = transport
+        self._sleep = sleep
+        self._http: Optional[httpx.AsyncClient] = None
+        self._http_base: Optional[str] = None
+        self._token: Optional[str] = None
+        self._token_expiry: Optional[datetime] = None
+        self._token_env: Optional[str] = None  # environment that issued the token
+        self._auth_lock = asyncio.Lock()
+        self._refresh_lock = asyncio.Lock()
+
+    # ------------------------------------------------------------------ infra
+    def _client(self) -> httpx.AsyncClient:
+        base = self.settings.base_url  # raises if no environment is selected
+        if self._http is None or self._http_base != base:
+            self._discard_http()
+            self._http = httpx.AsyncClient(
+                base_url=base + "/",
+                timeout=self.settings.timeout_seconds,
+                transport=self._transport,
+                verify=ssl_context(),  # Windows certificate store - works behind corporate HTTPS inspection
+                headers={"Accept": "application/json"},
+            )
+            self._http_base = base
+        return self._http
+
+    def _discard_http(self) -> None:
+        old, self._http, self._http_base = self._http, None, None
+        if old is not None:
+            try:
+                asyncio.get_running_loop().create_task(old.aclose())
+            except RuntimeError:  # no running loop (tests / shutdown)
+                pass
+
+    def reset(self) -> None:
+        """Forget the token and connection - called when the environment changes or expires."""
+        self._token = self._token_expiry = self._token_env = None
+        self._discard_http()
+
+    async def aclose(self) -> None:
+        if self._http is not None:
+            await self._http.aclose()
+            self._http = None
+            self._http_base = None
+
+    def _auth_headers(self, extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+        scheme = self.settings.auth_scheme
+        headers = {"Authorization": f"{scheme} {self._token}" if scheme else str(self._token)}
+        if self.settings.source_header:
+            headers["Source"] = self.settings.source_header
+        if self.settings.domain_id_header:
+            headers["x-sp-domain-id"] = self.settings.domain_id_header
+        if extra:
+            headers.update({k: v for k, v in extra.items() if v})
+        return headers
+
+    # ------------------------------------------------------------------- auth
+    @property
+    def is_authenticated(self) -> bool:
+        if not self._token or not self._token_expiry:
+            return False
+        if self._token_env != self.settings.environment:  # never reuse a token across environments
+            return False
+        buffer = timedelta(minutes=self.settings.token_refresh_buffer_minutes)
+        return datetime.now(timezone.utc) < self._token_expiry - buffer
+
+    def token_status(self) -> Dict[str, Any]:
+        profile = self.settings.profile
+        return {
+            "environment": profile.name if profile else None,
+            "base_url": profile.base_url if profile else None,
+            "authenticated": self.is_authenticated,
+            "token_expires_utc": self._token_expiry.isoformat() if self._token_expiry and self.is_authenticated else None,
+        }
+
+    async def authenticate(self, force: bool = False) -> ApiResult:
+        async with self._auth_lock:
+            if self.settings.profile is None:
+                return ApiResult(False, error_desc="No SurePrep environment selected - ask the user and call select_environment.")
+            if self.is_authenticated and not force:
+                return ApiResult(True, data=self.token_status())
+            environment = self.settings.environment
+            creds = self._credentials_provider()
+            if creds is None:
+                return ApiResult(
+                    False,
+                    error_desc=(
+                        f"No Client ID / Client Secret stored for '{environment}'. "
+                        f"Run: python scripts\\store_credentials.py --env {environment}"
+                    ),
+                )
+            try:
+                response = await self._client().post(
+                    "Authenticate/GetToken",
+                    json={"ClientID": creds.client_id, "ClientSecret": creds.client_secret},
+                )
+            except httpx.HTTPError as exc:
+                logger.error("GetToken network error: %s", type(exc).__name__)
+                return ApiResult(False, error_desc=f"Network error calling GetToken: {exc}")
+
+            logger.info("GetToken -> HTTP %s", response.status_code)  # body never logged
+            if response.status_code != 200:
+                code, desc = parse_error(response)
+                return ApiResult(False, error_code=code, error_desc=desc, http_status=response.status_code)
+            try:
+                data = response.json()
+            except ValueError:
+                return ApiResult(False, error_desc="GetToken returned a non-JSON body", http_status=200)
+            token = _ci_get(data, "token", "Token", "access_token") if isinstance(data, dict) else None
+            if not token:
+                return ApiResult(False, error_desc="GetToken response did not contain a token", http_status=200)
+            # Stage returns token/tokenExpiry, Prod returns Token/TokenExpiry - lookup is case-insensitive.
+            self._token = str(token)
+            self._token_env = environment
+            self._token_expiry = _parse_expiry(_ci_get(data, "tokenExpiry", "expires")) or (
+                datetime.now(timezone.utc) + DEFAULT_TOKEN_LIFETIME
+            )
+            logger.info("Authenticated to %s; token valid until %s", self.settings.label, self._token_expiry.isoformat())
+            return ApiResult(True, data=self.token_status())
+
+    async def _ensure_token(self) -> None:
+        if not self.is_authenticated:
+            result = await self.authenticate()
+            if not result.success:
+                raise AuthenticationError(result.message)
+
+    # ---------------------------------------------------------------- request
+    async def _request(
+        self,
+        path: str,
+        *,
+        json_body: Any = None,
+        params: Optional[Dict[str, Any]] = None,
+        files: Optional[Dict[str, Any]] = None,
+        headers: Optional[Dict[str, str]] = None,
+        timeout: Optional[float] = None,
+    ) -> httpx.Response:
+        await self._ensure_token()
+        reauthed = False
+        attempt = 0
+        while True:
+            sent_token = self._token
+            try:
+                response = await self._client().post(
+                    path,
+                    json=json_body,
+                    params=params,
+                    files=files,
+                    headers=self._auth_headers(headers),
+                    timeout=timeout or self.settings.timeout_seconds,
+                )
+            except NOT_SENT_ERRORS as exc:
+                # The request never reached SurePrep, so retrying cannot create duplicates.
+                if attempt >= self.settings.max_retries:
+                    raise
+                delay = 2 ** attempt
+                logger.warning("%s network error (%s); retry %d in %ss", path, type(exc).__name__, attempt + 1, delay)
+                attempt += 1
+                await self._sleep(delay)
+                continue
+
+            if response.status_code == 401 and not reauthed:
+                reauthed = True
+                if self._token != sent_token and self.is_authenticated:
+                    continue  # a parallel request already refreshed the token - just retry with it
+                logger.warning("%s -> 401; re-authenticating once", path)
+                async with self._refresh_lock:
+                    if self._token == sent_token:  # nobody refreshed while we waited
+                        result = await self.authenticate(force=True)
+                        if not result.success:
+                            return response
+                continue
+            if response.status_code in RETRIABLE_HTTP_STATUSES and attempt < self.settings.max_retries:
+                delay = 2 ** attempt
+                logger.warning("%s -> HTTP %s; retry %d in %ss", path, response.status_code, attempt + 1, delay)
+                attempt += 1
+                await self._sleep(delay)
+                continue
+            return response
+
+    async def _safe(self, coro) -> ApiResult:
+        try:
+            return await coro
+        except AuthenticationError as exc:
+            return ApiResult(False, error_desc=str(exc))
+        except NOT_SENT_ERRORS as exc:
+            return ApiResult(False, error_desc=f"Network error (SurePrep unreachable): {type(exc).__name__}: {exc}")
+        except httpx.HTTPError as exc:
+            # Sent, but no reply (read timeout, dropped connection...). Never retried automatically.
+            return ApiResult(
+                False,
+                error_desc=(f"Network error - no reply from SurePrep ({type(exc).__name__}). The request may have been "
+                            "processed: check FileRoom before retrying."),
+                outcome_unknown=True,
+            )
+
+    # -------------------------------------------------------------- endpoints
+    async def create_binder(self, engagement: Dict[str, Any]) -> ApiResult:
+        return await self._safe(self._create_binder(engagement))
+
+    async def _create_binder(self, engagement: Dict[str, Any]) -> ApiResult:
+        logger.info("CreateBinder locator=%s fields=%s", engagement.get("Locator_No"), sorted(engagement))
+        response = await self._request("Binder/CreateBinder", json_body=engagement)
+        logger.info("CreateBinder -> HTTP %s", response.status_code)
+        if response.status_code != 200:
+            code, desc = parse_error(response)
+            logger.error("CreateBinder failed: %s", describe(code, desc, response.status_code))
+            return ApiResult(False, error_code=code, error_desc=desc, http_status=response.status_code)
+
+        text = response.text.strip().strip('"')
+        try:
+            data = response.json()
+        except ValueError:
+            data = text
+        if _body_has_error(data):
+            code, desc = parse_error(response)
+            return ApiResult(False, error_code=code, error_desc=desc, http_status=200)
+        binder_id: Any = None
+        if isinstance(data, dict):
+            binder_id = _ci_get(data, "BinderID", "Binder_Id", "binderId")
+        elif isinstance(data, (int, str)):
+            binder_id = data
+        if binder_id is None or not str(binder_id).strip().isdigit() or int(str(binder_id)) <= 0:
+            return ApiResult(False, error_desc=f"Unexpected CreateBinder response: {text[:200]}", http_status=200)
+        return ApiResult(True, data=int(str(binder_id)))
+
+    async def upload_document(
+        self,
+        binder_id: int,
+        file_path: Path,
+        upload_name: Optional[str] = None,
+        options: Optional[Dict[str, Optional[int]]] = None,
+        additive_job_id: Optional[str] = None,
+    ) -> ApiResult:
+        return await self._safe(self._upload_document(binder_id, file_path, upload_name, options, additive_job_id))
+
+    async def _upload_document(self, binder_id, file_path, upload_name, options, additive_job_id) -> ApiResult:
+        merged = dict(self.settings.upload_defaults)
+        merged.update(options or {})
+        # Spelled exactly as each environment's Swagger shows it: Stage binder_id, Prod binder_Id.
+        params: Dict[str, Any] = {self.settings.upload_binder_param: int(binder_id)}
+        params.update({k: int(v) for k, v in merged.items() if v is not None})
+        name = upload_name or file_path.name
+        content_type = CONTENT_TYPES.get(file_path.suffix.lower()) or mimetypes.guess_type(name)[0] or "application/octet-stream"
+        content = file_path.read_bytes()
+        logger.info("UploadBinderDocuments binder=%s file=%s (%d bytes)", binder_id, name, len(content))
+        response = await self._request(
+            "Binder/UploadBinderDocuments",
+            params=params,
+            files={"file": (name, content, content_type)},
+            headers={"x-additive-jobid": additive_job_id} if additive_job_id else None,
+            timeout=self.settings.upload_timeout_seconds,
+        )
+        logger.info("UploadBinderDocuments -> HTTP %s", response.status_code)
+        if response.status_code != 200:
+            code, desc = parse_error(response)
+            return ApiResult(False, error_code=code, error_desc=desc, http_status=response.status_code)
+        try:
+            data = response.json()
+        except ValueError:
+            data = response.text
+        if _body_has_error(data):
+            code, desc = parse_error(response)
+            return ApiResult(False, error_code=code, error_desc=desc, http_status=200)
+        return ApiResult(True, data=data)
+
+    async def submit_binder(
+        self,
+        binder_id: int,
+        is_processed_by_additive: Optional[int] = None,
+        is_in_house_process: Optional[int] = None,
+        additive_job_id: Optional[str] = None,
+    ) -> ApiResult:
+        return await self._safe(self._submit_binder(binder_id, is_processed_by_additive, is_in_house_process, additive_job_id))
+
+    async def _submit_binder(self, binder_id, is_additive, is_in_house, additive_job_id) -> ApiResult:
+        body = {
+            "Binder_Id": int(binder_id),
+            "IsProcessedByAdditive": int(self.settings.additive_default if is_additive is None else is_additive),
+            "IsInHouseProcess": int(self.settings.in_house_default if is_in_house is None else is_in_house),
+        }
+        logger.info("SubmitBinder %s", body)
+        response = await self._request(
+            "Binder/SubmitBinder",
+            json_body=body,
+            headers={"x-additive-jobid": additive_job_id} if additive_job_id else None,
+        )
+        logger.info("SubmitBinder -> HTTP %s", response.status_code)
+        if response.status_code != 200:
+            code, desc = parse_error(response)
+            return ApiResult(False, error_code=code, error_desc=desc, http_status=response.status_code)
+        try:
+            data = response.json()
+        except ValueError:
+            data = response.text
+        if _body_has_error(data):
+            code, desc = parse_error(response)
+            return ApiResult(False, error_code=code, error_desc=desc, http_status=200)
+        return ApiResult(True, data=body)
+
+    async def lookup(self, endpoint: str) -> ApiResult:
+        """Read-only Lookup call, e.g. 'Lookup/ServiceTypes'. data = the parsed JSON (a list of records)."""
+        return await self._safe(self._lookup(endpoint))
+
+    async def _lookup(self, endpoint: str) -> ApiResult:
+        logger.info("%s", endpoint)
+        response = await self._request(endpoint)
+        logger.info("%s -> HTTP %s", endpoint, response.status_code)
+        if response.status_code != 200:
+            code, desc = parse_error(response)
+            return ApiResult(False, error_code=code, error_desc=desc, http_status=response.status_code)
+        try:
+            data = response.json()
+        except ValueError:
+            return ApiResult(False, error_desc=f"Unexpected {endpoint} response: {response.text[:200]}", http_status=200)
+        if isinstance(data, dict) and _body_has_error(data):
+            code, desc = parse_error(response)
+            return ApiResult(False, error_code=code, error_desc=desc, http_status=200)
+        return ApiResult(True, data=data)
+
+    async def get_status(self, binder_id: int) -> ApiResult:
+        """Read-only: current status of a binder. data = {"status": Name, "status_id": Id, "date": Date}."""
+        return await self._safe(self._get_status(binder_id))
+
+    async def _get_status(self, binder_id: int) -> ApiResult:
+        response = await self._request("Binder/GetStatus", json_body={"Binder_Id": int(binder_id)})
+        logger.info("GetStatus %s -> HTTP %s", binder_id, response.status_code)
+        if response.status_code != 200:
+            code, desc = parse_error(response)
+            return ApiResult(False, error_code=code, error_desc=desc, http_status=response.status_code)
+        try:
+            data = response.json()
+        except ValueError:
+            return ApiResult(False, error_desc=f"Unexpected GetStatus response: {response.text[:200]}", http_status=200)
+        if isinstance(data, list):
+            data = data[0] if data and isinstance(data[0], dict) else {}
+        if not isinstance(data, dict):
+            return ApiResult(False, error_desc=f"Unexpected GetStatus response: {str(data)[:200]}", http_status=200)
+        code = _ci_get(data, "error_code", "ErrorCode")
+        message = _ci_get(data, "error_message", "ErrorDesc", "Message")
+        if code not in (None, "", "0", 0) or (message and _ci_get(data, "Name") in (None, "")):
+            return ApiResult(False, error_code=str(code) if code not in (None, "") else None,
+                             error_desc=str(message or "GetStatus returned an error"), http_status=200)
+        return ApiResult(True, data={"status": _ci_get(data, "Name"), "status_id": _ci_get(data, "Id"),
+                                     "date": _ci_get(data, "Date")})
+
+    async def launch_review_wizard(self, binder_id: int, email: str) -> ApiResult:
+        """POST /V7/RWAPI2.0/LaunchReviewWizard -> data = the Review Wizard URL. The URL is never logged."""
+        return await self._safe(self._launch_review_wizard(binder_id, email))
+
+    async def _launch_review_wizard(self, binder_id: int, email: str) -> ApiResult:
+        response = await self._request("RWAPI2.0/LaunchReviewWizard", json_body={"Email": email, "BinderID": int(binder_id)})
+        logger.info("LaunchReviewWizard binder=%s -> HTTP %s", binder_id, response.status_code)
+        if response.status_code != 200:
+            code, desc = parse_error(response)
+            return ApiResult(False, error_code=code, error_desc=desc, http_status=response.status_code)
+        try:
+            data = response.json()
+        except ValueError:
+            return ApiResult(False, error_desc="Unexpected LaunchReviewWizard response (not JSON)", http_status=200)
+        if isinstance(data, str):
+            data = {"URL": data}
+        if not isinstance(data, dict):
+            return ApiResult(False, error_desc="Unexpected LaunchReviewWizard response", http_status=200)
+        code = _ci_get(data, "ErrorCode", "error_code")
+        url = _ci_get(data, "URL", "Url")
+        if code not in (None, "", "0", 0) or not url:
+            desc = _ci_get(data, "ErrorDesc", "error_message") or "No Review Wizard URL was returned"
+            return ApiResult(False, error_code=str(code) if code not in (None, "") else None, error_desc=str(desc), http_status=200)
+        return ApiResult(True, data=str(url).strip())

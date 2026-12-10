@@ -1,0 +1,24 @@
+__pycache__/
+*.py[cod]
+venv/
+.venv/
+.env
+.pytest_cache/
+logs/
+DocumentDropBox/
+AddDocs/
+Claude outputs/
+dist/
+exports/
+worker/
+ChatUploads/
+server_state.json
+*.log
+# Old V5 config held plain-text credentials - never commit it
+automation_config.json
+.data/
+
+
+/*.xlsx
+
+/*.xlsx
