@@ -126,9 +126,12 @@ async def test_numeric_file_makes_no_lookup_call(tmp_path, settings, make_client
     folder = make_folder(tmp_path, [["U1", "a@b.com", "LOC1", 3, 577872, 2456, None]], ["LOC1_W2.pdf"])
     processor = BinderProcessor(make_client(), settings)
     report = await processor.validate(folder / "Bulk Binder Creation.xlsx", folder)
-    assert report.outcomes[0].status == "READY" and fake_api.requests == []
+    # v2.11: the only calls are the domain checks (read-only, cached) - never the name lists.
+    names = ("/Lookup/ServiceTypes", "/Lookup/OfficeLocations", "/Lookup/BinderTemplateList")
+    assert report.outcomes[0].status == "READY"
+    assert not [r for r in fake_api.requests if r.url.path.endswith(names)]
     await processor.run_bulk(folder / "Bulk Binder Creation.xlsx", folder, "manual", archive=False)
-    assert not [r for r in fake_api.requests if "Lookup" in r.url.path]
+    assert not [r for r in fake_api.requests if r.url.path.endswith(names)]
 
 
 async def test_file_for_another_domain_is_refused_untouched(tmp_path, settings, make_client, fake_api):

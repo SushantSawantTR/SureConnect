@@ -29,6 +29,8 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+if (Path(__file__).resolve().parent.parent / "lib").is_dir():  # one-click (.mcpb) install: bundled packages
+    sys.path.insert(1, str(Path(__file__).resolve().parent.parent / "lib"))
 
 from credentials import delete_credentials, load_credentials, save_credentials  # noqa: E402
 

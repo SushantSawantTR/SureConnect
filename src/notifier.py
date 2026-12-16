@@ -8,6 +8,9 @@ Channels (each optional, configure with scripts/configure_notifications.py):
              secret: stored in Windows Credential Manager, never in a file or log.
   * Email  - SMTP (SUREPREP_SMTP_HOST / _PORT / _FROM / _USER, password in
              Credential Manager) to SUREPREP_NOTIFY_EMAIL_TO.
+  * Outlook - (v2.12.2) SUREPREP_NOTIFY_OUTLOOK=1: the message is sent to
+             SUREPREP_NOTIFY_EMAIL_TO by this PC's Outlook (your own mailbox), so no
+             mail server or password is needed. Windows only; Outlook must be set up.
 
 Content is counts, run ID, environment and file paths. Client locators are
 added only if SUREPREP_NOTIFY_INCLUDE_LOCATORS=1. Names, emails and SSNs are
@@ -18,7 +21,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
+import re
 import smtplib
+import subprocess
+import sys
 from email.message import EmailMessage
 from typing import Callable, List, Optional
 
@@ -30,18 +37,49 @@ from tls import ssl_context
 
 logger = logging.getLogger(__name__)
 
+EMAIL_PATTERN = re.compile(r"^[^@\s;,<>\"']+@[^@\s;,<>\"']+\.[^@\s;,<>\"']+$")
+
+# Subject, body and recipients reach PowerShell only as environment variables, never inside the
+# command text, so nothing in a message can change what the script does.
+OUTLOOK_SCRIPT = (
+    "$ErrorActionPreference = 'Stop'; "
+    "$outlook = New-Object -ComObject Outlook.Application; "
+    "$mail = $outlook.CreateItem(0); "
+    "$mail.To = $env:SUREPREP_OUTLOOK_TO; "
+    "$mail.Subject = $env:SUREPREP_OUTLOOK_SUBJECT; "
+    "$mail.Body = $env:SUREPREP_OUTLOOK_BODY; "
+    "$mail.Send()"
+)
+
+
+def run_outlook_script(env_vars: dict) -> None:
+    """Send one email with the local Outlook (COM) through PowerShell. Raises on failure; message text is never logged."""
+    env = dict(os.environ)
+    env.update(env_vars)
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                             "-Command", OUTLOOK_SCRIPT],
+                            env=env, capture_output=True, text=True, timeout=90, creationflags=flags)
+    if result.returncode != 0:
+        first = next((line.strip() for line in (result.stderr or "").splitlines() if line.strip()), "")
+        raise RuntimeError(f"Outlook could not send the message (exit {result.returncode}): {first[:200]}")
+
+
 LEVEL_COLORS = {"success": "Good", "warning": "Warning", "error": "Attention", "info": "Default"}
 
 
 class Notifier:
     def __init__(self, settings: Settings, secret_provider: Callable[[str], Optional[str]] = get_secret,
                  transport: Optional[httpx.AsyncBaseTransport] = None, smtp_factory=smtplib.SMTP,
-                 ssl_factory=smtplib.SMTP_SSL) -> None:
+                 ssl_factory=smtplib.SMTP_SSL, outlook_runner: Optional[Callable[[dict], None]] = None,
+                 platform: str = sys.platform) -> None:
         self.settings = settings
         self._secret = secret_provider
         self._transport = transport
         self._smtp_factory = smtp_factory
         self._ssl_factory = ssl_factory
+        self._outlook_runner = outlook_runner or run_outlook_script
+        self._platform = platform
 
     # ------------------------------------------------------------- channels
     def channels(self) -> List[str]:
@@ -50,7 +88,22 @@ class Notifier:
             found.append("teams")
         if self.settings.smtp_host and self.settings.notify_email_to and self.settings.smtp_from:
             found.append("email")
+        if self.outlook_problem() is None:
+            found.append("outlook")
         return found
+
+    def outlook_recipients(self) -> List[str]:
+        return [a for a in self.settings.notify_email_to if EMAIL_PATTERN.match(a)]
+
+    def outlook_problem(self) -> Optional[str]:
+        """None when the Outlook channel can be used, otherwise why not (for --show and the chat)."""
+        if not self.settings.notify_outlook:
+            return "off (SUREPREP_NOTIFY_OUTLOOK is not 1)"
+        if not self._platform.startswith("win"):
+            return "needs Windows with Outlook"
+        if not self.outlook_recipients():
+            return "no valid address in SUREPREP_NOTIFY_EMAIL_TO"
+        return None
 
     def wants(self, level: str) -> bool:
         mode = self.settings.notify_on
@@ -69,6 +122,8 @@ class Notifier:
             try:
                 if channel == "teams":
                     await self._send_teams(title, lines, level)
+                elif channel == "outlook":
+                    await asyncio.to_thread(self._send_outlook, title, lines)
                 else:
                     await asyncio.to_thread(self._send_email, title, lines)
                 sent.append(channel)
@@ -92,6 +147,13 @@ class Notifier:
             response = await client.post(url, json=payload)
         if response.status_code >= 300:
             raise RuntimeError(f"Teams webhook returned HTTP {response.status_code}")
+
+    def _send_outlook(self, title: str, lines: List[str]) -> None:
+        self._outlook_runner({
+            "SUREPREP_OUTLOOK_TO": "; ".join(self.outlook_recipients()),
+            "SUREPREP_OUTLOOK_SUBJECT": f"[SurePrep Binder] {title}",
+            "SUREPREP_OUTLOOK_BODY": "\n".join(lines) + "\n\n- SurePrep Binder MCP server (sent by your Outlook)",
+        })
 
     def _send_email(self, title: str, lines: List[str]) -> None:
         s = self.settings

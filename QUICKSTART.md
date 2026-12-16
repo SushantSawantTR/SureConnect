@@ -41,13 +41,23 @@ In a new chat, say for example:
    - **7216 consent is not an Excel column.** The server sends `1` for every new binder (`SUREPREP_7216_CONSENT` in `.env`).
 2. Put each client's documents in the same folder, named **`{locator_No}_anything.pdf`**, for example `ABC123_W2.pdf`.
 3. Close Excel, then in chat say **"process the DocumentDropBox"**.
-4. Claude runs a **dry run** first. Nothing is sent yet. For each row it shows **NEW binder** or **ADD to binder X**, Additive, OCR and the documents. Reply **"go"** to create, upload and submit. On **Prod**, Claude asks you to confirm explicitly.
+4. Claude runs a **dry run** first. Nothing is sent yet. Since 2.11 it also checks what your domain requires (for example a custom field) and flags those rows. For each row it shows **NEW binder** or **ADD to binder X**, Additive, OCR and the documents. Reply **"go"** to create, upload and submit. On **Prod**, Claude asks you to confirm explicitly.
 5. The Excel file and documents are then moved to **`DocumentDropBox\Archive\<run>\`**: `Processed` for binders that went through, or `Failed` with a ready-to-fix retry workbook. A **Results** workbook there lists the status, binder ID, **time taken** and any error per row; the chat summary shows the same times and the run's total. Nothing is ever deleted, and the drop box is left empty for the next batch.
 
 **Other things you can ask:**
 - *"Create a binder for …"* creates a single binder.
 - *"Add these documents to binder 123456"* adds documents to an existing binder; no new binder is created.
 - *"What's the status of my binders?"* checks every binder of your last run (or *"status of binder 49775383"*, *"status for CCHSIM1_86"*) live in SurePrep. It only reads, so nothing changes.
+- *"Tell me everything about binder 49775383"* (or *"why is binder 49775383 stuck?"*) gives one answer with its details, status, latest audit entries, pending items and a next step. It only reads. *(2.11)*
+- *"What needs my attention today?"* sorts your recent binders into ready for review, waiting on the client, no recent activity and needs fixing, each with a next step. *(2.12)*
+- *"What's missing for binder 730585?"* / *"Draft the follow-up for binder 730585"* lists the binder's missing items and drafts an email for you to review; nothing is sent. *(2.12)*
+- *"Show the final documents for binder 730797"* / *"Download the final documents for binder 730797"* lists or saves the SPbinder PDF and the other finished files (to Downloads\SurePrep\...). *"Print binder 730797"* has SurePrep make them - you confirm first. *"Tell me when new final documents appear"* adds this to your status alerts. *(2.13)*
+- *"Open binder 730797"* opens it in the SurePrep desktop app (SPbinder) on your PC, signed in with your SurePrep login email. *(2.14)*
+- *"Change the status of binders 730581 and 730797 to Ready for Review"*, *"make anna@firm.com the owner of binder 730581"*, *"set project ID P-100 on binder 730581"* - or an Excel file with Binder_ID / Action / New_Value - shows a preview first; nothing changes until you say yes. *"Undo bulk update &lt;id&gt;"* previews putting the old values back. *(2.15)*
+- *"Roll forward 2025 to 2026"* makes next season's bulk Excel, pre-filled and with the 2026 templates picked; you review it, then the usual dry run. *(2.16)*
+- *"Sort the loose documents in the drop folder"* suggests which client each PDF belongs to and a `<Locator>_` name - read on your PC only; nothing is renamed until you say yes. *(2.16)*
+- *"Tell me when my binders change status, with a morning summary at 08:30"* sets up Teams/email alerts through the background worker. *(2.12)*
+- *"Show this month's dashboard"* opens a one-page dashboard of the binders you made, time per binder and, if you say how many minutes a binder takes by hand, the estimated time saved. *(2.11)*
 - *"Open the review wizard for binder 49775383, my email is you@firm.com"* opens SurePrep's Review Wizard for that binder in your browser. To skip the email each time, set `SUREPREP_REVIEWER_EMAIL` in `.env`.
 - **Paste and attach:** paste a binder row (header and values copied from Excel), attach the documents and say *"create this binder"*. Claude saves the documents in `ChatUploads`, shows a preview, and creates the binder after you say *go*. Use test documents here; keep real client documents in the drop box.
 - *"Export the run history"* writes an Excel file listing every binder created.

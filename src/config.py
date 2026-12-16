@@ -73,6 +73,38 @@ def default_data_dir() -> Path:
 _NON_PROD_HOST_TAGS = ("stage", "staging", "dev", "uat", "qa", "test", "sandbox", "localhost")
 
 
+def set_env_values(path: Path, updates: Dict[str, Optional[str]]) -> None:
+    """Set (or, with None, remove) KEY=VALUE lines in a .env file; every other line is kept as it is."""
+    raw = path.read_bytes().decode("utf-8-sig") if path.exists() else ""
+    newline = "\r\n" if "\r\n" in raw else "\n"
+    lines = raw.splitlines()
+    done = set()
+    kept = []
+    for line in lines:
+        key = line.split("=", 1)[0].strip() if "=" in line and not line.lstrip().startswith("#") else None
+        if key in updates:
+            if updates[key] is not None and key not in done:
+                kept.append(f"{key}={updates[key]}")
+            done.add(key)
+            continue
+        kept.append(line)
+    kept.extend(f"{k}={v}" for k, v in updates.items() if v is not None and k not in done)
+    path.write_text(newline.join(kept) + newline, encoding="utf-8", newline="")
+
+
+def is_bundle_install() -> bool:
+    """True for a one-click (.mcpb) install: packages in <root>/lib and no venv / project .env."""
+    return (PROJECT_ROOT / "lib").is_dir() and not (PROJECT_ROOT / "venv").exists()
+
+
+def settings_env_file() -> Path:
+    """The .env file this install reads its local settings from (a one-click install keeps it in the data folder,
+    because Claude Desktop replaces the extension folder on every update)."""
+    if (PROJECT_ROOT / ".env").exists() or not is_bundle_install():
+        return PROJECT_ROOT / ".env"
+    return default_data_dir() / ".env"
+
+
 def _load_dotenv(path: Path) -> None:
     """Minimal .env loader (KEY=VALUE lines). Real env vars always win."""
     if not path.exists():
@@ -171,6 +203,13 @@ class Settings:
     smtp_user: Optional[str] = None
     smtp_starttls: bool = True
     smtp_ssl: bool = False  # implicit TLS (port 465)
+    notify_outlook: bool = False  # v2.12.2: email SUREPREP_NOTIFY_EMAIL_TO through this PC's Outlook (no server/password)
+    # v2.11: ask SurePrep what the domain requires (custom field, 7216 consent, Additive) before each run.
+    domain_rules_enabled: bool = True
+    # v2.11: minutes a binder takes by hand in FileRoom - used ONLY for the dashboard's "time saved" estimate.
+    manual_minutes_per_binder: Optional[float] = None
+    # v2.12: pause between SurePrep calls when many binders are checked (briefing, status alerts) - rate limits unknown.
+    briefing_pause_seconds: float = 0.25
     # The environment (+ optional SurePrep domain/firm) chosen in chat for this session.
     profile: Optional[EnvironmentProfile] = None
     domain: str = ""
@@ -236,6 +275,7 @@ class Settings:
 
 def load_settings() -> Settings:
     _load_dotenv(PROJECT_ROOT / ".env")
+    _load_dotenv(default_data_dir() / ".env")  # v2.16: settings file of a one-click install (project .env wins)
 
     if os.environ.get("SUREPREP_ENV") or os.environ.get("SUREPREP_BASE_URL"):
         logger.warning("SUREPREP_ENV / SUREPREP_BASE_URL are ignored: the environment is chosen in chat each session.")
@@ -287,13 +327,29 @@ def load_settings() -> Settings:
         notify_on=os.environ.get("SUREPREP_NOTIFY_ON", "all").strip().lower(),
         notify_include_locators=_env_bool("SUREPREP_NOTIFY_INCLUDE_LOCATORS", False),
         notify_email_to=[a.strip() for a in os.environ.get("SUREPREP_NOTIFY_EMAIL_TO", "").replace(";", ",").split(",") if a.strip()],
+        notify_outlook=_env_bool("SUREPREP_NOTIFY_OUTLOOK", False),
         smtp_host=os.environ.get("SUREPREP_SMTP_HOST") or None,
         smtp_port=int(os.environ.get("SUREPREP_SMTP_PORT", "587")),
         smtp_from=os.environ.get("SUREPREP_SMTP_FROM") or None,
         smtp_user=os.environ.get("SUREPREP_SMTP_USER") or None,
         smtp_starttls=_env_bool("SUREPREP_SMTP_STARTTLS", True),
         smtp_ssl=_env_bool("SUREPREP_SMTP_SSL", os.environ.get("SUREPREP_SMTP_PORT", "").strip() == "465"),
+        domain_rules_enabled=os.environ.get("SUREPREP_DOMAIN_RULES", "on").strip().lower() not in ("off", "0", "false", "no"),
+        manual_minutes_per_binder=_env_minutes("SUREPREP_MANUAL_MINUTES_PER_BINDER"),
+        briefing_pause_seconds=max(0.0, min(5.0, float(os.environ.get("SUREPREP_CALL_PAUSE_SECONDS", "0.25") or 0.25))),
     )
+
+
+def _env_minutes(name: str) -> Optional[float]:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        logger.warning("%s=%r is not a number - ignored", name, raw)
+        return None
+    return value if 0 < value <= 600 else None
 
 
 def resolve_environment_name(text: str) -> Optional[str]:

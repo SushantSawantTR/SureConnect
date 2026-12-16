@@ -54,11 +54,19 @@ async def _no_sleep(_seconds: float) -> None:
 
 @pytest.fixture(autouse=True)
 def isolated_data_dir(tmp_path, monkeypatch):
-    """Every test gets its own data folder (locks, worker files, history) - never the real one."""
+    """Every test gets its own data folder (locks, worker files, history) - never the real one.
+    The user's own .env (and any SUREPREP_* variable it already loaded) is ignored, so the tests always run
+    against the built-in defaults whatever is configured on this PC."""
+    import config
+    monkeypatch.setattr(config, "_load_dotenv", lambda path: None)
+    for key in [k for k in os.environ if k.startswith("SUREPREP_")]:
+        monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("SUREPREP_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.delenv("SUREPREP_WORKER_DIR", raising=False)
     import credentials
     credentials._SESSION.clear()  # session-only logins never leak between tests
+    import domain_rules
+    domain_rules.clear_cache()  # cached domain answers never leak between tests
 
 
 @pytest.fixture

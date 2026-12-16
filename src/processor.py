@@ -37,6 +37,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+import domain_rules
 import excel_io
 import lookups
 from binder_fields import build_binder, normalize
@@ -258,6 +259,27 @@ class BinderProcessor:
         self.settings = settings
         self.lock = asyncio.Lock()
         self.history_file = settings.log_dir / "run_history.jsonl"
+        self.domain_rules: Optional[domain_rules.DomainRules] = None  # v2.11: what the logged-in domain requires
+
+    async def refresh_domain_rules(self) -> Optional["domain_rules.DomainRules"]:
+        """Read (or reuse) the domain's rules. Never raises: a failure only means the checks are skipped."""
+        try:
+            self.domain_rules = await domain_rules.get_rules(self.client, self.settings)
+        except Exception as exc:  # pragma: no cover - defensive, lookups already return ApiResult
+            logger.warning("Domain checks skipped: %s", type(exc).__name__)
+            self.domain_rules = None
+        return self.domain_rules
+
+    @staticmethod
+    def _has_new_binders(rows) -> bool:
+        """Domain checks only apply to rows that create a binder; a file that only adds documents needs no lookup."""
+        return any(not lookups._is_add_row(raw) for _, raw in rows)
+
+    def _domain_rules_note(self) -> Optional[str]:
+        rules = self.domain_rules
+        if rules and rules.scope == self.settings.scope and rules.answered:
+            return rules.summary()
+        return None  # SurePrep answered nothing (e.g. an older API release): stay quiet, nothing was checked
 
     @property
     def ledger_file(self) -> Path:
@@ -304,10 +326,19 @@ class BinderProcessor:
             _, rows = excel_io.read_rows(excel_path)
         except Exception:
             return self.validate_file(excel_path, folder, run_options)  # reports the read error
-        if self._file_scope_error(excel_path) or not lookups.rows_need_lookup(rows):
+        if self._file_scope_error(excel_path):
             return self.validate_file(excel_path, folder, run_options)
-        prepared = await self.prepare_rows(excel_path, rows)
-        return self.validate_file(excel_path, folder, run_options, prepared=prepared)
+        if self._has_new_binders(rows):
+            await self.refresh_domain_rules()
+        if not lookups.rows_need_lookup(rows):
+            report = self.validate_file(excel_path, folder, run_options)
+        else:
+            prepared = await self.prepare_rows(excel_path, rows)
+            report = self.validate_file(excel_path, folder, run_options, prepared=prepared)
+        note = self._domain_rules_note()
+        if note and not report.fatal_error:
+            report.notes.insert(0, note)
+        return report
 
     # --------------------------------------------------------------- planning
     def plan(self, raw: Dict[str, Any], folder: Path, row: Optional[int] = None) -> PlannedBinder:
@@ -325,6 +356,10 @@ class BinderProcessor:
         if not planned.is_add:
             self._apply_7216_consent(planned)
             self._check_required_fields(planned)
+            rules = self.domain_rules
+            if rules and rules.scope == self.settings.scope:  # never apply one domain's rules to another
+                rules.check(planned.engagement, planned.submit, self.settings.additive_default,
+                            planned.errors, planned.warnings)
         if not planned.errors and not docs and planned.needs_documents and not planned.submit_only:
             what = "to add to binder %s" % binder_id if planned.is_add else ""
             planned.errors.append(f"No documents named '{planned.locator}_*' {what} found in {folder}".replace("  ", " "))
@@ -527,6 +562,8 @@ class BinderProcessor:
         async with self.lock:
             report = RunReport(self._new_run_id(), trigger, self.settings.label, None, _now())
             try:
+                if not lookups._is_add_row(raw):
+                    await self.refresh_domain_rules()
                 plan = self.plan(raw, folder)
                 plan.no_submit = plan.is_add and not submit
                 outcome = await self.execute(plan, run_options=run_options)
@@ -638,6 +675,11 @@ class BinderProcessor:
             return report
         rows = prepared.rows  # names already replaced by IDs (the retry workbook gets the IDs too)
         report.notes.extend(prepared.notes)
+        if self._has_new_binders(rows):
+            await self.refresh_domain_rules()
+            note = self._domain_rules_note()
+            if note:
+                report.notes.insert(0, note)
         plans = self.plan_rows(rows, folder, prepared.resolution)
         report.orphan_documents = [p.name for p in find_orphan_documents(folder, [p.locator for p in plans], [excel_path])]
         run_dir = folder / ARCHIVE_DIR_NAME / run_id
@@ -848,6 +890,13 @@ class BinderProcessor:
             if int(entry["binder_id"]) == int(binder_id):
                 return entry
         return None
+
+    def binder_history(self, binder_id: int) -> List[Dict[str, Any]]:
+        """Every run in this environment + domain that touched a binder (creation and later additions), oldest first."""
+        found = [dict(entry, run_id=record.get("run_id"), when=record.get("finished") or record.get("started"),
+                      trigger=record.get("trigger"))
+                 for record, entry in self._binder_entries() if int(entry["binder_id"]) == int(binder_id)]
+        return list(reversed(found))
 
     def latest_run_binders(self) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]:
         """The newest run in this environment + domain that produced binder IDs, and those binders (Excel order)."""

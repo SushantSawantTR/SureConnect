@@ -47,6 +47,16 @@ The worker **cannot** see the Claude Desktop config's `env` block, so keep setti
 
 `setup.ps1` does this for you. To do it by hand, merge `claude_desktop_config.example.json` into `%APPDATA%\Claude\claude_desktop_config.json`, then restart Claude Desktop. Keep only one `sureprep-binder` entry: replace the old V5 one rather than running both.
 
+### One-click install (pilot, 2.16)
+
+A `.mcpb` file installs the server in Claude Desktop with a double-click (or by dragging it onto the window) and shows a settings form (environments, your SurePrep login email, Downloads folder, chat upload folder). Logins still go into the Windows pop-up and Credential Manager.
+
+- Build it on a PC with the project venv: `venv\Scripts\python scripts\build_mcpb.py` -> `dist\SurePrep-Binder-Assistant-<version>.mcpb`. Packages are installed into the bundle with the venv's pip (so the usual package feed is used).
+- The installing PC needs **Windows and the same Python version** (major.minor) as the PC that built it, as `python` on PATH; the manifest states it.
+- Run history and settings live in `%LOCALAPPDATA%\SurePrepBinderMCP` (a one-click install reads its `.env` from there), so an extension update keeps them.
+- The background worker is still installed with a command: ask Claude "how do I install the background worker?" (`get_worker_install_command`).
+- On Team/Enterprise plans an admin can turn off installing extensions - check your organisation's setting first.
+
 ---
 
 ## 2. Choosing the environment
@@ -88,6 +98,17 @@ The worker **cannot** see the Claude Desktop config's `env` block, so keep setti
 | `create_single_binder` | All 32 V7 CreateBinder fields, plus `IsProcessedByAdditive` and `IsInHouseProcess` |
 | `add_documents_to_binder` | Adds new documents to an **existing** binder: no CreateBinder, uploads the new `{Locator_No}_*` documents, then calls SubmitBinder once. See section 3a. |
 | `get_binder_status` | **Read-only.** Shows the current SurePrep status of binders (`POST /V7/Binder/GetStatus`): status name, status ID and the date it was set. Give binder IDs, a Locator_No (its latest binder in this environment + domain), or nothing for every binder of the latest run. Nothing is changed in SurePrep, and Prod needs no confirmation. |
+| `get_binder_360` | **Read-only (new in 2.11).** Everything about ONE binder in one answer: details (client, owner, members, office, service, template, dates), current status and days in it, states, the latest audit-log entries, pending items for the client and tax year (uncleared notes, unreviewed items, open client requests), this tool's own history for it, and a suggested next step. Give a binder ID or a Locator_No. A section SurePrep refuses shows as "not available"; the rest still shows. Nothing is logged. |
+| `get_attention_briefing` | **Read-only (2.12).** "What needs my attention today?" Sorts this tool's binders of the last N days (default 30) in the logged-in environment + domain into needs fixing, ready for review, waiting on the client, no recent activity, in progress and finished, each with a next step. Calls are spaced out (`SUREPREP_CALL_PAUSE_SECONDS`) and capped. |
+| `get_missing_items` | **Read-only (2.12).** The binder's Missing Items Report and the client's open requests, so Claude can draft a follow-up email for you to review. Never sends anything; the client's email address is not stored. |
+| `get_final_documents` | **Read-only (2.13).** The final documents SurePrep made for a binder (SPbinder PDF, tax return draft, TDO report, Missing Items report, DWP PDF, binder data file) with version, size, date and ID. |
+| `download_final_documents` | **Read-only (2.13).** Saves a binder's final documents (newest version of each type, or `document_ids` / `all_versions`) to `Downloads\SurePrep\<ENV>-<DOMAIN>\<binder>`. Never overwrites a file and never puts the files into the chat; does not take them out of SurePrep's delivery queue. |
+| `print_binder` | **Changes data (2.13).** Asks SurePrep to make a binder's final documents (`PrintBinder`). First call = preview only; it prints only with `confirm=true` after you said yes for that binder (plus `confirm_production` in Prod). Only when SurePrep's work is finished (error 1149 otherwise). Uses the domain's daily/hourly print limit, which the whole firm shares (1151/1152). |
+| `open_binder` | **2.14.** Opens a binder in the SurePrep desktop app (SPbinder / SmartWorkPapers) on this PC. SurePrep makes a one-time `.pbfx` sign-in file for YOUR login (`DownloadBinderPBFX`, `Mapped_Id` = your SurePrep login email, as you give it or from `SUREPREP_USER_EMAIL` / `SUREPREP_REVIEWER_EMAIL`). The file is written to a private temp folder, opened at once and deleted 2 minutes later; it is never shown or logged. SurePrep refuses with 1111 (email not an active user of the domain), 1120 (no 7216 consent), 1110 (status does not allow it yet). |
+| `bulk_update_binders` | **Changes data (2.15).** Change the status, owner, office location or project ID of up to 50 binders (typed, pasted, or an Excel file with Binder_ID / Action / New_Value). Always two steps: a preview that reads every binder and checks SurePrep's rules (current → new, warnings, skipped rows with the reason), then `run_plan_id` runs exactly that preview once, one binder at a time (plus `confirm_production` in Prod). Status: only after SurePrep's verification and only to the firm's own statuses; it can start the domain's print/delivery workflow and cannot be set back to "no firm status". Owner: the current members are sent along so nobody is dropped (SurePrep adds the old owner as a member), and the binder is re-read to report any change. Owner/office need your own SurePrep login email. Old values go to `.data/bulk_updates.jsonl`; `undo_plan_id` previews putting them back. |
+| `create_rollforward_excel` | **Read-only (2.16).** Season roll-forward: a pre-filled Bulk Binder Creation Excel for the next tax year, from every binder of the source year in SurePrep (`BinderInfo/GetBinderDetails` with client ID "0") plus this tool's archived Excel files (client email, names). Picks the new year's template (same name as last year's, or the only one for that binder type + tax software), skips clients that already have a binder of that type for the target year, marks empty required cells yellow and lists what to check on a "Roll-forward review" sheet. SSNs, client passwords and trust EINs are not copied unless asked. Creates no binders. |
+| `sort_documents` | **Local only (2.16).** Smart document intake: for documents in the drop folder without a `<Locator_No>_` prefix, reads each PDF's text on this PC (pypdf) and suggests the client (Excel row) - by SSN or its last 4, trust EIN, locator / client ID or name - and a new name `<Locator>_<form> - <name>` (W-2, 1099-x, 1098, K-1...). Preview first; `apply_plan_id` renames exactly that preview (never overwrites, skips files changed since); `undo_plan_id` renames back. The text is never shown, logged or sent anywhere. No OCR: scans and pictures are listed for sorting by hand. |
+| `get_worker_install_command` | **2.16.** Shows the exact PowerShell command to install / restart the background worker for this installation (useful for a one-click install). |
 | `launch_review_wizard` | Starts SurePrep's **Review Wizard** for one binder (`POST /V7/RWAPI2.0/LaunchReviewWizard`, with the binder ID and the reviewer's SurePrep email) and **opens it in your default browser**. Give the binder ID or a Locator_No. Claude never guesses the email: you give it, or set `SUREPREP_REVIEWER_EMAIL` in `.env`. The returned link signs you in, so it isn't shown in chat (unless you ask for it) and isn't logged. Only `https` links on `sureprep.com` are opened; add other hosts with `SUREPREP_REVIEW_HOSTS`. |
 | `prepare_chat_upload` / `create_binders_from_chat` | **Binders from chat:** paste binder details (copied from Excel, up to 20 rows) and attach the documents. See section 3f. |
 | `enable_automation` | Checks the folder every N minutes. The first check runs immediately. |
@@ -100,6 +121,8 @@ The worker **cannot** see the Claude Desktop config's `env` block, so keep setti
 | `list_background_jobs` | Worker health, plus each job's folder, environment, last check, runs and errors |
 | `update_background_job` | `pause`, `resume` or `remove` a job. Resuming a Prod job needs `confirm_production`. |
 | `export_run_history` | Excel export of run history (one row per binder) for reporting. See section 3d. |
+| `watch_binder_status` | **2.12.** Status-change alerts by Teams/email for the logged-in environment + domain, run by the background worker (works with Claude Desktop closed): every 15 min (5-240) it reads the status of this tool's recent binders and sends one message listing the ones that moved. Optional `digest_time` (HH:MM) sends the attention briefing once a day; `documents=true` (2.13) also tells you when new final documents appear (checked hourly per binder; type and version only). Asking again updates the existing alerts. Read-only. Needs a remembered login and a notification channel; manage it with `list_background_jobs` / `update_background_job`. |
+| `create_dashboard` | **New in 2.11.** One-page HTML dashboard in your Downloads folder, opened in the browser: new binders per day, by environment and domain, time per binder, what needed attention, latest binders, and estimated time saved when the minutes per binder by hand are known. From this PC's run history only (no SurePrep call, no login). See section 3d. |
 
 ### 3a. Adding documents to an existing binder
 
@@ -155,6 +178,7 @@ powershell -ExecutionPolicy Bypass -File scripts\install_worker.ps1
 Unattended runs (chat automation and the background worker) can notify you. Manual chat runs report in the chat.
 
 - **Teams:** in the channel, choose **⋯ → Workflows → "Post to a channel when a webhook request is received"**, copy the URL, then run `python scripts\configure_notifications.py --teams`. The URL is stored in Credential Manager.
+- **Outlook (easiest):** run `python scripts\configure_notifications.py --outlook you@firm.com`. It saves `SUREPREP_NOTIFY_OUTLOOK=1` and `SUREPREP_NOTIFY_EMAIL_TO` in `.env`, and alerts are then sent by this PC's Outlook from your own mailbox: no mail server, no password. Windows only; Outlook must be set up on the PC (if it is closed, the message waits in the Outbox until Outlook opens). Test with `--test`; turn off with `--remove-outlook`.
 - **Email:** set `SUREPREP_SMTP_HOST`, `_PORT`, `_FROM`, `_USER` and `SUREPREP_NOTIFY_EMAIL_TO` in `.env`. If a password is needed, run `configure_notifications.py --smtp-password`. TLS is always verified, and a password is never sent without encryption. Port 465 uses implicit TLS.
 - **Check it works:** run `python scripts\configure_notifications.py --test`.
 - **What gets sent:** an alert when each run finishes (totals, environment, run ID, Results file), and **one** alert per distinct problem, not one every cycle. For example, automation stopping because of credentials. `SUREPREP_NOTIFY_ON=failures` sends only problems. Client locators are included only if `SUREPREP_NOTIFY_INCLUDE_LOCATORS=1`. Names, emails and SSNs are never sent.
@@ -163,6 +187,7 @@ Unattended runs (chat automation and the background worker) can notify you. Manu
 
 - **Parallel binders:** `SUREPREP_MAX_CONCURRENCY` (default **1**, maximum 10) processes several binders of one run at the same time. Results keep the Excel row order. Raise it to 3–5 only after a Stage test, because SurePrep's rate limits aren't documented. HTTP 429 responses are retried.
 - **Time taken:** every binder that reaches SurePrep is timed from its first API call (CreateBinder, or the first upload when adding documents) to its last (SubmitBinder, or the step that failed). The time appears on each line of the chat summary (`· 12.4 s`), in a **Time taken (s)** column of `Results.xlsx`, in the run history and in the export. The summary also shows the run's total time. Dry runs send nothing, so they aren't timed.
+- **Dashboard (2.11):** `create_dashboard` (for example, "show this month's dashboard", "dashboard for last month on PROD", "dashboard, a binder takes 12 minutes by hand") writes `SurePrep Binder dashboard - <period> - <timestamp>.html` to Downloads and opens it. Time saved = new binders x minutes by hand - the time the tool took; it is shown only when the minutes are known, and it is labelled as an estimate.
 - **Export:** `export_run_history` (for example, "export the last 30 days for PROD") writes `exports\SurePrep binder runs <ENV> <timestamp>.xlsx`, with a Binders sheet (one row per binder: status, binder ID, mode, Additive, error, time taken) and a Runs sheet (including total time).
 - **Not for the analytics dashboard:** the Binder Analytics dashboard reads SurePrep's firm-wide API submission log, which already includes this server's submissions. Don't add this export to that workbook, or they'll be counted twice.
 
@@ -175,7 +200,8 @@ Say *"give me the Bulk Binder Creation Excel for this domain"* after logging in.
 - **When the file is validated or processed**, every name is matched (upper/lower case ignored) against a **fresh** lookup and replaced by its ID. The dry run shows `IDs: template '…' → 41947082 · office 'Irvine' → 21741`. An unknown name makes that row invalid, with suggestions. If the lookups can't be read, nothing is sent and the file stays where it is.
 - **BinderTypeId** is filled from a template picked by name when the row leaves it blank.
 - **Wrong-domain guard:** a file made for one environment + domain is refused while another is selected, and is left where it is.
-- **Nothing changes for numeric files:** a file with numeric IDs only makes no lookup call and is processed exactly as before. The retry workbook stores the resolved IDs.
+- **Nothing changes for numeric files:** a file with numeric IDs only makes no name lookup and is processed exactly as before. The retry workbook stores the resolved IDs.
+- **Domain checks (2.11):** if the domain's custom field is turned on, the `custom_Field` header is red (required) with a note naming the field, and the "How to use" sheet lists the domain's settings. The same checks run on every dry run and run with new binders, for numeric files too: an empty custom field (error 1094) and service types 3 / 5 without 7216 consent (error 1339) are flagged before anything is sent; a row asking for Additive in a domain with Additive off gets a warning.
 
 ### 3f. Binders from chat (paste details + attach documents)
 
@@ -234,11 +260,16 @@ Settings come from `.env` in the project folder, which both the server and the w
 | `SUREPREP_URL_STAGE` / `SUREPREP_URL_PROD` | not set | Override an environment's API root, normally not needed |
 | `SUREPREP_7216_CONSENT` | `1` | Is7216ConsentReceived sent with **every** new binder (SurePrep requires it), so it is **not** an Excel column. If an old Excel row says `0`, that row is refused rather than sent with 1. `excel` = read it from each row instead. |
 | `SUREPREP_UPLOAD_IS_OCR` / `SUREPREP_UPLOAD_IS_K1` | `1` / `0` | Default upload flags. Most domains refuse SubmitBinder without at least one OCR document (error 1107). They can be overridden per run with the `isOCR` / `isK1Document` tool options, or per Excel row with the `isOCR` / `isK1Document` columns. |
-| `SUREPREP_REQUIRED_FIELDS[_<ENV>[_<DOMAIN>]]` | not set | Extra fields a domain requires, for example `SUREPREP_REQUIRED_FIELDS_STAGE_ADDITIVE_01=custom_Field`. The dry run checks them before anything is sent. |
+| `SUREPREP_REQUIRED_FIELDS[_<ENV>[_<DOMAIN>]]` | not set | Extra fields a domain requires, for example `SUREPREP_REQUIRED_FIELDS_STAGE_ADDITIVE_01=custom_Field`. The dry run checks them before anything is sent. Since 2.11 the custom field is usually detected automatically (see `SUREPREP_DOMAIN_RULES`). |
+| `SUREPREP_DOMAIN_RULES` | `on` | **2.11.** Before a run with new binders, read the domain's custom field, 7216 consent and Additive settings from SurePrep (read-only, cached 30 min) and flag rows SurePrep would reject (errors 1094, 1339). `off` turns it off. |
+| `SUREPREP_CALL_PAUSE_SECONDS` | `0.25` | **2.12.** Pause between SurePrep calls when many binders are checked (attention briefing, status alerts). SurePrep's rate limits are not published. |
+| `SUREPREP_MANUAL_MINUTES_PER_BINDER` | not set | **2.11.** Minutes one binder takes by hand in FileRoom. Used only for the dashboard's "estimated time saved". |
 | `SUREPREP_MAX_CONCURRENCY` | `1` | Binders processed in parallel within one run (maximum 10) |
 | `SUREPREP_WORKER_CHECK_SECONDS` | `60` | Default check interval for new background jobs (minimum 15) |
 | `SUREPREP_NOTIFY_ON` | `all` | `all`, `failures` or `off` |
 | `SUREPREP_NOTIFY_EMAIL_TO`, `SUREPREP_SMTP_*` | not set | Email notifications (see 3c) |
+| `SUREPREP_USER_EMAIL` | not set | Your SurePrep login email for `open_binder` (falls back to `SUREPREP_REVIEWER_EMAIL`) |
+| `SUREPREP_NOTIFY_OUTLOOK` | off | `1` = send notifications to `SUREPREP_NOTIFY_EMAIL_TO` through this PC's Outlook (see 3c) |
 | `SUREPREP_DATA_DIR` | `%LOCALAPPDATA%\SurePrepBinderMCP` | Where logs, locks and worker files live. If you change it, also change the two worker scripts. |
 | `SUREPREP_ADDITIVE_DEFAULT` | `0` | `IsProcessedByAdditive` for SubmitBinder. An Excel column with the same name overrides it per row. |
 | `SUREPREP_UPLOAD_IS_BOOKMARK_ONLY` | `0` | UploadBinderDocuments `isBookmarkOnly` flag |
@@ -279,9 +310,22 @@ src/
   logging_setup.py        Logging with masking (server and worker)
   environment.py          Per-session environment selection, gate and idle expiry
   error_codes.py          SurePrep error hints
+  domain_rules.py         Automatic domain checks: custom field, 7216 consent, Additive (Lookup V7, cached)
+  binder360.py            Binder 360: one read-only answer from details, status, audit log, pending items, history
+  dashboard.py            Team dashboard (self-contained HTML) from run history
+  briefing.py             Attention briefing: recent binders sorted by next step (status, audit log, pending items)
+  status_watch.py         Status-change alerts and morning digest (background worker job kind "status_watch")
+  missing_items.py        Missing Items Report + open client requests for the follow-up draft
+  final_documents.py      Final documents: list, download (read-only), print (confirmed), new-document alerts
+  open_binder.py          Open a binder in the SurePrep desktop app (one-time .pbfx, private temp folder, deleted)
+  bulk_update.py          Bulk status / owner / office / project ID changes: preview, run, journal, undo
+  roll_forward.py         Season roll-forward Excel (SurePrep list + archived Excel files)
+  smart_intake.py         Local-only document sorting (PDF text on this PC -> client suggestions)
 scripts/setup.ps1          One-step install / update
 scripts/store_credentials.py
 scripts/configure_notifications.py
 scripts/install_worker.ps1, uninstall_worker.ps1, start_worker.bat
+scripts/build_mcpb.py      One-click install file (.mcpb) for Claude Desktop - pilot
+packaging/manifest.template.json
 templates/Bulk Binder Creation - V7 template.xlsx, Bulk Binder Creation - SAMPLE.xlsx
 ```

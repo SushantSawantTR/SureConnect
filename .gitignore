@@ -22,3 +22,7 @@ automation_config.json
 /*.xlsx
 
 /*.xlsx
+
+# v2.16 one-click install build output
+build/
+*.mcpb

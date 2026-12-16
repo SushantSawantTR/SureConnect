@@ -52,6 +52,30 @@ DEFAULT_TOKEN_LIFETIME = timedelta(minutes=55)  # used only if tokenExpiry is mi
 # retried, because CreateBinder / Upload / Submit are not idempotent.
 NOT_SENT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
 
+VERIFIED_NO_STATUS = "Completed by SurePrep - no firm status set yet"
+
+
+def is_verified_no_status(status_id: Any) -> bool:
+    """GetStatus Id 0: SurePrep finished verification and the firm has not set a status of its own yet."""
+    return str(status_id).strip() == "0"
+
+
+def status_label(name: Any, status_id: Any) -> str:
+    """SurePrep's status name, or a readable label when it sends none.
+
+    API.Proc_GetBinderStatus answers Id 0 with an empty name when verification is complete
+    (Fax2Tax2Completed = 1) and no domain status is assigned (SurePrep's status list calls 0 "Completed");
+    Ids above 100 are the domain's own statuses.
+    """
+    text_name = "" if name is None else str(name).strip()
+    if text_name:
+        return text_name
+    if is_verified_no_status(status_id):
+        return VERIFIED_NO_STATUS
+    if status_id in (None, ""):
+        return "unknown"
+    return f"status {status_id} (SurePrep sent no name)"
+
 
 @dataclass
 class ApiResult:
@@ -118,6 +142,18 @@ def parse_error(response: httpx.Response) -> Tuple[Optional[str], Optional[str]]
     if code_m or desc_m:
         return (code_m.group(1).strip() if code_m else None, desc_m.group(1).strip() if desc_m else None)
     return None, text.strip() or response.reason_phrase
+
+
+def _disposition_name(header: str) -> Optional[str]:
+    """File name from a Content-Disposition header (filename* first), or None."""
+    if not header:
+        return None
+    match = re.search(r"filename\*\s*=\s*(?:UTF-8|utf-8)''([^;]+)", header)
+    if match:
+        from urllib.parse import unquote
+        return unquote(match.group(1).strip().strip('"')) or None
+    match = re.search(r'filename\s*=\s*"?([^";]+)"?', header)
+    return match.group(1).strip() if match else None
 
 
 def _body_has_error(data: Any) -> bool:
@@ -459,7 +495,11 @@ class SurePrepV7Client:
         return ApiResult(True, data=data)
 
     async def get_status(self, binder_id: int) -> ApiResult:
-        """Read-only: current status of a binder. data = {"status": Name, "status_id": Id, "date": Date}."""
+        """Read-only: current status of a binder. data = {"status": label, "status_id": Id, "date": Date}.
+
+        "status" is SurePrep's Name, or a readable label when SurePrep sends none (see status_label).
+        "date" is the time SurePrep answered (API.Proc_GetBinderStatus returns GETDATE()), not when the
+        status changed, so it is not shown as "since"."""
         return await self._safe(self._get_status(binder_id))
 
     async def _get_status(self, binder_id: int) -> ApiResult:
@@ -481,7 +521,8 @@ class SurePrepV7Client:
         if code not in (None, "", "0", 0) or (message and _ci_get(data, "Name") in (None, "")):
             return ApiResult(False, error_code=str(code) if code not in (None, "") else None,
                              error_desc=str(message or "GetStatus returned an error"), http_status=200)
-        return ApiResult(True, data={"status": _ci_get(data, "Name"), "status_id": _ci_get(data, "Id"),
+        status_id = _ci_get(data, "Id")
+        return ApiResult(True, data={"status": status_label(_ci_get(data, "Name"), status_id), "status_id": status_id,
                                      "date": _ci_get(data, "Date")})
 
     async def launch_review_wizard(self, binder_id: int, email: str) -> ApiResult:
@@ -508,3 +549,164 @@ class SurePrepV7Client:
             desc = _ci_get(data, "ErrorDesc", "error_message") or "No Review Wizard URL was returned"
             return ApiResult(False, error_code=str(code) if code not in (None, "") else None, error_desc=str(desc), http_status=200)
         return ApiResult(True, data=str(url).strip())
+
+    # ------------------------------------------------- v2.11 read-only binder information
+    # Shapes taken from the SurePrep API source (BinderInfoController / BinderController, V7). Bodies are never
+    # logged: they can hold client names, staff emails and IP addresses.
+    async def _read_json(self, path: str, body: Any, what: str) -> ApiResult:
+        response = await self._request(path, json_body=body)
+        logger.info("%s -> HTTP %s", what, response.status_code)
+        if response.status_code != 200:
+            code, desc = parse_error(response)
+            return ApiResult(False, error_code=code, error_desc=desc, http_status=response.status_code)
+        try:
+            data = response.json()
+        except ValueError:
+            return ApiResult(False, error_desc=f"Unexpected {what} response (not JSON)", http_status=200)
+        if _body_has_error(data):
+            code, desc = parse_error(response)
+            return ApiResult(False, error_code=code, error_desc=desc, http_status=200)
+        return ApiResult(True, data=data)
+
+    async def get_binder_details(self, binder_id: int) -> ApiResult:
+        """POST /V7/BinderInfo/GetBinderDetails/{binderId} -> BinderDetailsResponseV7 (client, owner, service, template...)."""
+        return await self._safe(self._read_json(f"BinderInfo/GetBinderDetails/{int(binder_id)}", None, "GetBinderDetails"))
+
+    async def list_binders(self, tax_year: int, page: int = 1, page_size: int = 500) -> ApiResult:
+        """Read-only, v2.16. POST /V7/BinderInfo/GetBinderDetails {TaxYear, ClientID: ["0"]} -> every binder of the domain
+        for that tax year (BinderDetailsResponseV7 list, PageSize at most 500)."""
+        body = {"TaxYear": int(tax_year), "ClientID": ["0"], "PageNumber": int(page), "PageSize": int(page_size), "BinderType": ""}
+        return await self._safe(self._read_json("BinderInfo/GetBinderDetails", body, "GetBinderDetails(list)"))
+
+    async def get_status_with_states(self, binder_id: int) -> ApiResult:
+        """POST /V7/Binder/GetBindersStatusWithStates -> {RecordCount, Binderdetail: [{status, Date, States: [...]}]}."""
+        body = {"Binder_Id": int(binder_id), "TaxYear": 0, "PageNumber": 1, "PageSize": 10}
+        return await self._safe(self._read_json("Binder/GetBindersStatusWithStates", body, "GetBindersStatusWithStates"))
+
+    async def get_audit_log(self, binder_id: int) -> ApiResult:
+        """POST /V7/Binder/GetBinderAuditLog -> [{Event, EventDescription, EventTime, LoginUserName, ...}]."""
+        return await self._safe(self._read_json("Binder/GetBinderAuditLog", {"Binder_Id": int(binder_id)}, "GetBinderAuditLog"))
+
+    async def get_pending_items(self, tax_year: int, client_id: str) -> ApiResult:
+        """POST /V7/BinderInfo/GetBinderPendingItems -> BinderInfoModel (uncleared notes, unreviewed items, open requests).
+        SurePrep answers per client + tax year, not per binder."""
+        body = {"TaxYear": int(tax_year), "ClientID": str(client_id), "PageNumber": 1, "PageSize": 500}
+        return await self._safe(self._read_json("BinderInfo/GetBinderPendingItems", body, "GetBinderPendingItems"))
+
+    # --------------------------------------------------------- v2.12 read-only: Missing Items Report
+    async def get_mi_report(self, binder_id: int) -> ApiResult:
+        """POST /V7/MIReport/GetReport -> [{Category, Subcategory, Message, TaxSoftwarePath}].
+        SurePrep answers error 1138 until the report has been generated (during verification)."""
+        return await self._safe(self._read_json("MIReport/GetReport", {"Binder_Id": int(binder_id)}, "GetReport"))
+
+    # --------------------------------------------------------- v2.13: final documents
+    async def get_documents(self, binder_id: int) -> ApiResult:
+        """Read-only. POST /V7/Binder/GetDocuments {Binder_ID} -> [{DocumentID, DocumentName, DocumentType, Version,
+        Size, CreatedDate, ...}]: the finished files SurePrep made (SPbinder PDF, tax return draft, MI report...)."""
+        return await self._safe(self._read_json("Binder/GetDocuments", {"Binder_ID": int(binder_id)}, "GetDocuments"))
+
+    async def download_document(self, document_id: str) -> ApiResult:
+        """Read-only. POST /V7/Binder/DownloadDocument?documentID=... -> the file.
+        data = {"content": bytes, "file_name": str|None, "content_type": str}. Content is never logged.
+        Downloading does not take the document out of SurePrep's delivery queue."""
+        return await self._safe(self._download_document(document_id))
+
+    async def _download_document(self, document_id: str) -> ApiResult:
+        response = await self._request("Binder/DownloadDocument", params={"documentID": str(document_id)},
+                                       timeout=max(120.0, float(self.settings.timeout_seconds)))
+        logger.info("DownloadDocument -> HTTP %s", response.status_code)
+        content_type = response.headers.get("content-type", "")
+        if response.status_code != 200 or "json" in content_type.lower():
+            code, desc = parse_error(response)
+            code = code or response.headers.get("error_code") or None
+            desc = response.headers.get("error_message") or desc
+            if response.status_code == 200 and not code:
+                desc = desc or "SurePrep sent no file"
+            return ApiResult(False, error_code=code, error_desc=desc, http_status=response.status_code)
+        if not response.content:
+            return ApiResult(False, error_desc="SurePrep sent an empty file", http_status=200)
+        return ApiResult(True, data={"content": response.content, "content_type": content_type,
+                                     "file_name": _disposition_name(response.headers.get("content-disposition", ""))})
+
+    async def download_binder_pbfx(self, binder_id: int, email: str) -> ApiResult:
+        """POST /V7/Binder/DownloadBinderPBFX {Binder_Id, Mapped_Id} -> a .pbfx file that opens the binder in the SurePrep
+        desktop app. Mapped_Id = the user's own SurePrep login email (active, non-API user of the domain; 1111 otherwise).
+        The file works as a one-time sign-in ticket: its content is never logged. data = {"content", "file_name"}."""
+        return await self._safe(self._download_binder_pbfx(binder_id, email))
+
+    async def _download_binder_pbfx(self, binder_id: int, email: str) -> ApiResult:
+        response = await self._request("Binder/DownloadBinderPBFX", json_body={"Binder_Id": int(binder_id), "Mapped_Id": email})
+        logger.info("DownloadBinderPBFX %s -> HTTP %s", binder_id, response.status_code)
+        content_type = response.headers.get("content-type", "")
+        if response.status_code != 200 or "json" in content_type.lower() or not response.content:
+            code, desc = parse_error(response)
+            if response.status_code == 401 and not code:
+                code, desc = "401", "Not permitted for this binder (it may belong to another domain)"
+            if response.status_code == 200 and not code:
+                desc = "SurePrep sent no file"
+            return ApiResult(False, error_code=code, error_desc=desc, http_status=response.status_code)
+        return ApiResult(True, data={"content": response.content,
+                                     "file_name": _disposition_name(response.headers.get("content-disposition", ""))})
+
+    # --------------------------------------------------------- v2.15: bulk updates (CHANGE DATA, never retried once sent)
+    async def change_binder_status(self, binder_id: int, status_id: int) -> ApiResult:
+        """CHANGES DATA: POST /V7/Binder/ChangeBinderStatus {Binder_Id, Status_Id}. Only after SurePrep's verification and
+        only to one of the domain's own statuses (1119 otherwise). SurePrep then starts the domain's print workflow."""
+        return await self._safe(self._write("Binder/ChangeBinderStatus", {"Binder_Id": int(binder_id), "Status_Id": int(status_id)},
+                                            "ChangeBinderStatus", binder_id))
+
+    async def update_owner_member(self, binder_id: int, login_email: str, owner_email: Optional[str] = None,
+                                  assign_members: Optional[list] = None, location_id: int = 0) -> ApiResult:
+        """CHANGES DATA: POST /V7/Binder/UpdateOwnerMember. AssignMember REPLACES the binder's member list, so callers pass
+        the full list they want kept. data = [{ErrorCode, ErrorDesc, FieldName, Message}]; success = no ErrorCode."""
+        body: Dict[str, Any] = {"Binder_Id": int(binder_id), "LoginUserEmail": login_email, "LocationID": int(location_id or 0)}
+        if owner_email:
+            body["OwnerEmail"] = owner_email
+        if assign_members is not None:
+            body["AssignMember"] = list(assign_members)
+        return await self._safe(self._write("Binder/UpdateOwnerMember", body, "UpdateOwnerMember", binder_id, per_field=True))
+
+    async def update_project_id(self, binder_id: int, project_id: str, client_id: str, binder_type: str, tax_year: int) -> ApiResult:
+        """CHANGES DATA: POST /V7/Binder/UpdateProjectID (overwrites the binder's project ID / PS project)."""
+        body = {"BinderID": int(binder_id), "ProjectID": project_id, "ClientId": client_id, "BinderType": binder_type,
+                "TaxYear": int(tax_year)}
+        return await self._safe(self._write("Binder/UpdateProjectID", body, "UpdateProjectID", binder_id))
+
+    async def _write(self, path: str, body: Dict[str, Any], what: str, binder_id: int, per_field: bool = False) -> ApiResult:
+        response = await self._request(path, json_body=body)
+        logger.info("%s %s -> HTTP %s", what, binder_id, response.status_code)
+        if response.status_code != 200:
+            code, desc = parse_error(response)
+            if response.status_code == 401 and not code:
+                code, desc = "401", "Not permitted for this binder (it may belong to another domain)"
+            return ApiResult(False, error_code=code, error_desc=desc, http_status=response.status_code)
+        if not per_field:
+            return ApiResult(True, data=None)
+        try:
+            data = response.json() if response.content else []
+        except ValueError:
+            data = []
+        rows = data if isinstance(data, list) else [data]
+        problems = [r for r in rows if isinstance(r, dict) and str(_ci_get(r, "ErrorCode") or "").strip() not in ("", "0")]
+        if problems:
+            first = problems[0]
+            return ApiResult(False, data=rows, error_code=str(_ci_get(first, "ErrorCode")),
+                             error_desc="; ".join(f"{_ci_get(p, 'ErrorDesc') or 'error'} ({_ci_get(p, 'FieldName') or '-'})"
+                                                  for p in problems), http_status=200)
+        return ApiResult(True, data=rows)
+
+    async def print_binder(self, binder_id: int) -> ApiResult:
+        """CHANGES DATA: POST /V7/Binder/PrintBinder {BinderID} - SurePrep makes the binder's final files (a print job).
+        Allowed only when SurePrep's work is finished (1149 otherwise); counts against the domain's shared daily/hourly
+        print limits (1151/1152). Never retried after it was sent."""
+        return await self._safe(self._print_binder(binder_id))
+
+    async def _print_binder(self, binder_id: int) -> ApiResult:
+        response = await self._request("Binder/PrintBinder", json_body={"BinderID": int(binder_id)})
+        logger.info("PrintBinder %s -> HTTP %s", binder_id, response.status_code)
+        if response.status_code != 200:
+            code, desc = parse_error(response)
+            if response.status_code == 401 and not code:
+                code, desc = "401", "Not permitted for this binder (it may belong to another domain)"
+            return ApiResult(False, error_code=code, error_desc=desc, http_status=response.status_code)
+        return ApiResult(True, data=(response.text or "Success").strip().strip('"'))

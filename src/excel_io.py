@@ -8,7 +8,7 @@ columns with blank cells no longer turn into "1.0" / "152586.0".
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Dict, List, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Font, PatternFill
@@ -207,11 +207,19 @@ _FLAG01 = {"LinkBinder", "RestrictOfficeLocation", "IsSCANverifyPlus", "IsProces
 _DATA_ROWS = 1000
 
 
-def write_domain_template(path: Path, lists, info: Dict[str, Any]) -> Path:
+MISSING_FILL = PatternFill("solid", fgColor="FFF2CC")
+
+
+def write_domain_template(path: Path, lists, info: Dict[str, Any], rules=None,
+                          prefill: Optional[List[Dict[str, Any]]] = None,
+                          review: Optional[List[List[Any]]] = None, guide_extra: Optional[List[str]] = None) -> Path:
     """
     Bulk template for ONE environment + domain: same columns as the standard template, but
     service_Type_ID / template_ID / office_Location_ID offer drop-downs of NAMES read from SurePrep.
     `lists` is a lookups.DomainLists; `info` is stored in the very hidden info sheet.
+    `rules` (optional domain_rules.DomainRules, v2.11): a custom field the domain turns on gets a red header.
+    v2.16: `prefill` = rows {field key: value} written from row 2 (empty required cells turn yellow), `review` = rows of an
+    extra 'Roll-forward review' sheet, `guide_extra` = lines added to the How-to-use sheet.
     """
     from openpyxl.comments import Comment
     from openpyxl.workbook.defined_name import DefinedName
@@ -230,6 +238,12 @@ def write_domain_template(path: Path, lists, info: Dict[str, Any]) -> Path:
     for idx, spec in enumerate(specs, start=1):
         if spec.required:
             ws.cell(row=1, column=idx).fill = PatternFill("solid", fgColor="C00000")
+    custom_required = bool(rules and rules.custom_field_enabled and "Custom_Field" in col_of)
+    if custom_required:
+        cell = ws.cell(row=1, column=col_of["Custom_Field"])
+        cell.fill = PatternFill("solid", fgColor="C00000")
+        cell.comment = Comment(f"Required in {where}: custom field {rules.custom_field_label} is turned on, "
+                               "so every new binder needs a value here.", "SurePrep MCP")
     ws.row_dimensions[1].height = 32
     ws.freeze_panes = "B2"
 
@@ -273,6 +287,15 @@ def write_domain_template(path: Path, lists, info: Dict[str, Any]) -> Path:
         for r in range(2, _DATA_ROWS + 1):
             ws.cell(row=r, column=col_of[key]).fill = PICK_FILL
 
+    for r_index, values in enumerate(prefill or [], start=2):
+        for key, idx in col_of.items():
+            value = values.get(key)
+            cell = ws.cell(row=r_index, column=idx)
+            if not is_blank(value):
+                cell.value = ";".join(map(str, value)) if isinstance(value, (list, tuple)) else value
+            elif ws.cell(row=1, column=idx).fill.fgColor.rgb in ("00C00000", "FFC00000") and key != "Binder_Id":
+                cell.fill = MISSING_FILL
+
     flags = DataValidation(type="list", formula1='"0,1"', allow_blank=True)
     truefalse = DataValidation(type="list", formula1='"TRUE,FALSE"', allow_blank=True)
     ws.add_data_validation(flags)
@@ -297,6 +320,7 @@ def write_domain_template(path: Path, lists, info: Dict[str, Any]) -> Path:
         "   Templates are shown as <TaxSoftware>-<TaxYear>-<Name>. A numeric ID typed instead still works.",
         "2. BinderTypeId can be left blank: it is taken from the chosen template.",
         "3. Red headers are required for a new binder. 7216 consent is not entered here (set by configuration).",
+    ] + ([f"   {rules.summary()}."] if rules is not None and rules.answered else []) + [
         f"4. Save the file as '{info.get('excel_name', 'Bulk Binder Creation.xlsx')}' in the drop folder, with the documents named "
         "{locator_No}_anything.pdf, and ask Claude to process the folder.",
         "",
@@ -304,10 +328,18 @@ def write_domain_template(path: Path, lists, info: Dict[str, Any]) -> Path:
         "because the same name can have a different ID there. Ask Claude for a new file for each environment + domain.",
         "If an office or template was added after this file was made, ask Claude for a new file.",
     ]
+    if guide_extra:
+        lines = list(guide_extra) + [""] + lines
     for text in lines:
         guide.append([text])
     guide.column_dimensions["A"].width = 130
     guide.cell(row=1, column=1).font = Font(bold=True, size=13, color="1F4E78")
+
+    if review:
+        rs = wb.create_sheet("Roll-forward review", 1)
+        for line in review:
+            rs.append(line)
+        _style_header(rs, [18, 12, 14, 12, 40, 90])
 
     # ---- very hidden info sheet
     meta = wb.create_sheet(INFO_SHEET)
