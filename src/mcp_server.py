@@ -15,6 +15,9 @@ Tools
   create_single_binder    Create, upload and submit one binder
   add_documents_to_binder Upload new documents to an EXISTING binder, then SubmitBinder (no CreateBinder)
   get_binder_status       Current SurePrep status of binders (by ID, by Locator_No, or the latest run) - read-only
+  get_binder_360          Everything about ONE binder: details, status, audit log, pending items, run history - read-only
+  get_attention_briefing  "What needs my attention today?" - this tool's recent binders sorted by next step - read-only
+  get_missing_items       What is still missing for ONE binder (Missing Items Report + open client requests) - read-only
   launch_review_wizard    Open SurePrep's Review Wizard for a binder in the user's browser
   prepare_chat_upload     Create a ChatUploads/<run> folder for documents attached in chat
   create_binders_from_chat Binder details pasted in chat + those documents: preview, then create (bulk pipeline)
@@ -28,7 +31,9 @@ Tools
   add_background_job      Watch a folder with the background worker (runs without Claude Desktop)
   list_background_jobs    Background worker health and every job's state
   update_background_job   Pause / resume / remove a background job
+  watch_binder_status     Status-change alerts (+ optional morning digest) by Teams/email, via the background worker
   export_run_history      Excel export of run history (one row per binder) for reporting
+  create_dashboard        One-page HTML dashboard: binders made, time per binder, estimated time saved (run history)
 """
 
 from __future__ import annotations
@@ -41,9 +46,13 @@ import logging
 import sys
 from pathlib import Path
 from datetime import datetime
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+# v2.16: one-click (.mcpb) installs ship their Python packages in <root>/lib (no venv).
+_BUNDLED_LIB = Path(__file__).resolve().parent.parent / "lib"
+if _BUNDLED_LIB.is_dir():
+    sys.path.insert(1, str(_BUNDLED_LIB))
 
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
@@ -58,16 +67,25 @@ import credential_prompt
 from credentials import (delete_credentials, forget_session, load_credentials, normalize_domain,
                          remember_for_session, save_credentials, saved_domains)
 from environment import EnvironmentSession
-from excel_io import write_domain_template, write_history_export, write_template
+from excel_io import read_rows, write_domain_template, write_history_export, write_template
+import binder360
+import briefing
+import dashboard
+import bulk_update
+import final_documents
+import open_binder
+import roll_forward
+import smart_intake
 import lookups
+import missing_items
 from file_lock import folder_lock_path, lock_owner, release, try_acquire
-from jobs import JobStore
+from jobs import JobStore, is_folder_job
 from notifier import Notifier
 from logging_setup import setup_logging
 from processor import BinderProcessor, format_seconds
 from sureprep_client import SurePrepV7Client
 
-__version__ = "2.10.0-v7"
+__version__ = "2.16.0-v7"
 
 settings = load_settings()
 
@@ -130,6 +148,45 @@ If any tool replies that no environment is selected (or the selection expired), 
 Every response starts with the environment banner - mention it to the user when reporting results.
 When the user asks for the status of binders, call get_binder_status (by binder IDs, Locator_No, or the latest run)
 and show the result as a table: Binder ID / Locator / Status / Status date.
+When the user asks for a dashboard, a summary of binders made this month / last month, time per binder or time
+saved, call create_dashboard. Time saved is an ESTIMATE: pass manual_minutes only when the user said how long one
+binder takes by hand; never invent it.
+When the user wants to be told when binders change status, or a morning summary in Teams/email, call
+watch_binder_status (needs the background worker and a notification channel). Pause/resume/remove it with
+update_background_job like any background job.
+When the user asks what is missing for a binder, or to draft / write a follow-up (chaser) to the client, call
+get_missing_items first. Draft the email in the chat: a short, polite message to the client listing EXACTLY the
+items it returned (nothing invented), from the user. The client's email address is not known - ask the user for it.
+Never send anything. Create an Outlook draft only if the user asks for one and an email tool is available, with the
+recipient the user gave; the user reviews and sends it. If nothing is missing, say so instead of drafting.
+When the user asks for a binder's final / finished / delivered documents (SPbinder PDF, tax return draft, Missing Items
+report...), call get_final_documents (read-only). To save them on the user's PC call download_final_documents (newest
+version of each type unless the user asks for all or names documents); the files never come into the chat. If there
+are none yet, the user can ask to print the binder: call print_binder WITHOUT confirm first, show its preview, and call
+it again with confirm=true only after the user said yes to printing THAT binder (plus confirm_production=true in Prod).
+Printing uses the domain's shared daily/hourly print limit - never print several binders unless the user asked for each.
+To get an email when new final documents appear, call watch_binder_status with documents=true.
+When the user asks to OPEN a binder ("open binder X", "open it in SPbinder / the desktop app"), call open_binder with the
+binder and the user's OWN SurePrep login email as the user gave it (or leave it out if SUREPREP_USER_EMAIL /
+SUREPREP_REVIEWER_EMAIL is set) - never guess it. The file it opens signs the user in: never ask for or show it.
+(The Review Wizard is a different thing - use launch_review_wizard when the user asks for the Review Wizard.)
+When the user asks to CHANGE the status, owner, office location or project ID of one or more binders (typed, pasted or in
+an Excel file), call bulk_update_binders with the changes (or excel_file) - this only PREVIEWS. Show the preview with
+its warnings (a status change can start the domain's print/delivery workflow; members are kept on an owner change).
+Only after the user says yes to that preview, call bulk_update_binders with run_plan_id (plus confirm_production=true in
+Prod). Owner and office changes need the user's OWN SurePrep login email (login_email) as the user gave it - never guess
+it. "Undo bulk update <id>" -> bulk_update_binders with undo_plan_id, which again only previews.
+When the user asks to roll binders forward to the next season / tax year ("roll forward 2025 to 2026", "prepare next
+season's binders"), call create_rollforward_excel with the source year. It only writes an Excel - relay what still needs
+filling and remind the user nothing is created until the usual dry run and run.
+When the user asks to sort / name / match loose documents in the drop folder to clients, call sort_documents. It reads
+the PDFs ON THE USER'S PC ONLY - never open, read or attach the documents yourself for this. Show its preview and call it
+again with apply_plan_id only after the user said yes; "undo document sorting <id>" -> undo_plan_id.
+When the user asks what needs their attention ("what needs my attention today?", "anything stuck?", "which binders
+are ready for review / waiting on the client?"), call get_attention_briefing and relay its groups with the next steps.
+When the user asks for everything about ONE binder ("tell me everything about binder X", "binder 360", "why is it
+stuck?", "what's happening with X"), call get_binder_360. Relay its sections as given - never add facts it did not
+return - and end with its next step. It may show client names and staff emails: keep them in the chat.
 When the user PASTES binder details (rows copied from Excel, or field: value lines) and wants binders created from
 them, usually with documents ATTACHED to the chat:
   1. call prepare_chat_upload (pass the locator) -> it returns a new folder on the user's PC;
@@ -155,7 +212,8 @@ server = Server("sureprep-binder", version=__version__, instructions=SERVER_INST
 # Tools that work without a selected environment (local or safety-only).
 UNGATED_TOOLS = {"select_environment", "set_folder_path", "check_automation_status", "get_run_history",
                  "create_excel_template", "disable_automation", "list_background_jobs", "update_background_job",
-                 "export_run_history", "forget_credentials", "log_off", "prepare_chat_upload"}
+                 "export_run_history", "forget_credentials", "log_off", "prepare_chat_upload", "create_dashboard",
+                 "get_worker_install_command", "sort_documents"}
 
 
 def text(message: str) -> List[TextContent]:
@@ -165,6 +223,9 @@ def text(message: str) -> List[TextContent]:
 def env_banner() -> str:
     return settings.banner
 
+
+# Replaceable in tests. Opens a .pbfx file with the app Windows has for it (the SurePrep desktop app).
+open_binder_fn = open_binder.default_opener
 
 # Replaceable in tests. Opens the login window on the user's screen (blocking -> run in a thread).
 credential_prompt_fn = credential_prompt.prompt_credentials
@@ -288,6 +349,87 @@ async def list_tools() -> List[Tool]:
                  "binder_ids": {"type": "array", "items": {"type": "integer"}, "maxItems": 100, "description": "Binder IDs to check"},
                  "Locator_No": {"type": "string", "description": "Check the latest binder created for this locator"},
                  "latest_run": {"type": "boolean", "description": "Check every binder of the most recent run (default when nothing else is given)"}}}),
+        Tool(name="get_binder_360",
+             description=("Everything about ONE binder in one answer, read live from SurePrep (read-only - nothing is changed): "
+                          "details (client, owner, members, office, service, template, dates), current status and how long, "
+                          "states, the latest audit-log entries (who did what, when), pending items for the client and tax "
+                          "year (uncleared notes, unreviewed items, open client requests), and this tool's own run history for "
+                          "it, plus a suggested next step. Give Binder_Id, or Locator_No for its latest binder here."),
+             inputSchema={"type": "object", "properties": {
+                 "Binder_Id": {"type": "integer", "description": "The binder to look at"},
+                 "Locator_No": {"type": "string", "description": "Instead of Binder_Id: the latest binder for this locator in "
+                                                                "this environment's run history"}}}),
+        Tool(name="get_attention_briefing",
+             description=("\"What needs my attention today?\" - read-only. Checks the binders this tool created or added to in "
+                          "the logged-in environment + domain during the last N days and sorts them: needs fixing (failed rows), "
+                          "ready for review, waiting on the client (open requests), no recent activity, in progress, finished - "
+                          "each with a next step. SurePrep calls are spaced out and capped."),
+             inputSchema={"type": "object", "properties": {
+                 "days": {"type": "integer", "minimum": 1, "maximum": 365, "description": "Look back this many days (default 30)"},
+                 "max_binders": {"type": "integer", "minimum": 1, "maximum": 100,
+                                 "description": "Check at most this many binders, newest first (default 40)"}}}),
+        Tool(name="get_missing_items",
+             description=("What is still missing for ONE binder, read live from SurePrep (read-only): the binder's Missing Items "
+                          "Report (category / item / message; SurePrep error 1138 means it has not been generated yet) and the "
+                          "client's open requests (documents waiting for upload, signature or review), plus the client name and "
+                          "tax year. Use it before drafting a follow-up email; it never sends anything. Give Binder_Id or Locator_No."),
+             inputSchema={"type": "object", "properties": {
+                 "Binder_Id": {"type": "integer", "description": "The binder"},
+                 "Locator_No": {"type": "string", "description": "Instead of Binder_Id: the latest binder for this locator"}}}),
+        Tool(name="get_final_documents",
+             description=("List the FINAL documents SurePrep made for ONE binder (read-only, POST /V7/Binder/GetDocuments): "
+                          "SPbinder PDF, tax return draft, TDO report, Missing Items report, DWP PDF, binder data file - with "
+                          "version, size, date and document ID. Give Binder_Id or Locator_No."),
+             inputSchema={"type": "object", "properties": {
+                 "Binder_Id": {"type": "integer", "description": "The binder"},
+                 "Locator_No": {"type": "string", "description": "Instead of Binder_Id: the latest binder for this locator"}}}),
+        Tool(name="download_final_documents",
+             description=("Save ONE binder's final documents on the user's PC (read-only in SurePrep; does not take them out of "
+                          "SurePrep's delivery queue). Default: the newest version of each document type, into "
+                          "Downloads\\SurePrep\\<ENV>-<DOMAIN>\\<binder>. Existing files are never overwritten. The files "
+                          "are never put into the chat."),
+             inputSchema={"type": "object", "properties": {
+                 "Binder_Id": {"type": "integer", "description": "The binder"},
+                 "Locator_No": {"type": "string", "description": "Instead of Binder_Id: the latest binder for this locator"},
+                 "document_ids": {"type": "array", "items": {"type": "string"},
+                                  "description": "Only these documents (IDs from get_final_documents)"},
+                 "all_versions": {"type": "boolean", "description": "Every version, not only the newest of each type"},
+                 "destination_folder": {"type": "string", "description": "Only if the user names another folder"}}}),
+        Tool(name="print_binder",
+             description=("Ask SurePrep to make ONE binder's final documents (POST /V7/Binder/PrintBinder - CHANGES DATA: starts "
+                          "a print job and uses the domain's shared daily/hourly print limit). Without confirm=true it only "
+                          "checks and previews. Allowed only when SurePrep's work on the binder is finished."),
+             inputSchema={"type": "object", "properties": {
+                 "Binder_Id": {"type": "integer", "description": "The binder"},
+                 "Locator_No": {"type": "string", "description": "Instead of Binder_Id: the latest binder for this locator"},
+                 "confirm": {"type": "boolean", "description": "true only after the user said yes to printing THIS binder"},
+                 "confirm_production": CONFIRM_PROD}}),
+        Tool(name="open_binder",
+             description=("Open ONE binder in the SurePrep desktop app (SPbinder / SmartWorkPapers) on the user's PC: SurePrep "
+                          "makes a one-time .pbfx sign-in file for the user's own login (POST /V7/Binder/DownloadBinderPBFX), "
+                          "which is opened at once and deleted 2 minutes later - never shown. Needs the user's SurePrep login "
+                          "email exactly as they gave it (default: SUREPREP_USER_EMAIL or SUREPREP_REVIEWER_EMAIL in .env)."),
+             inputSchema={"type": "object", "properties": {
+                 "Binder_Id": {"type": "integer", "description": "The binder"},
+                 "Locator_No": {"type": "string", "description": "Instead of Binder_Id: the latest binder for this locator"},
+                 "Email": {"type": "string", "description": "The user's own SurePrep login email, as the user gave it"}}}),
+        Tool(name="bulk_update_binders",
+             description=("Change the status, owner, office location or project ID of up to 50 binders - CHANGES DATA, always in "
+                          "two steps: (1) with `changes` (or `excel_file` with columns Binder_ID, Action, New_Value) it only "
+                          "PREVIEWS: reads each binder, checks SurePrep's rules and shows current -> new with warnings; "
+                          "(2) with run_plan_id (from the preview, after the user said yes) it runs exactly that preview once. "
+                          "Old values are saved; undo_plan_id previews putting them back."),
+             inputSchema={"type": "object", "properties": {
+                 "changes": {"type": "array", "items": {"type": "object", "properties": {
+                     "Binder_Id": {"type": "integer"},
+                     "action": {"type": "string", "enum": ["status", "owner", "office", "project_id"]},
+                     "value": {"type": "string", "description": "New status name, owner email, office location name or project ID"}},
+                     "required": ["Binder_Id", "action", "value"]}, "maxItems": 50},
+                 "excel_file": {"type": "string", "description": "Instead of changes: an .xlsx with Binder_ID, Action, New_Value"},
+                 "run_plan_id": {"type": "string", "description": "Run this preview - only after the user said yes to it"},
+                 "undo_plan_id": {"type": "string", "description": "Preview putting back the old values of this run"},
+                 "login_email": {"type": "string", "description": "The user's own SurePrep login email (owner/office changes), as the user gave it"},
+                 "confirm_production": CONFIRM_PROD}}),
         Tool(name="launch_review_wizard",
              description=("Start SurePrep's Review Wizard for ONE binder (POST /V7/RWAPI2.0/LaunchReviewWizard) and open it in the "
                           "user's default browser on their PC. Needs the binder (Binder_Id, or Locator_No = its latest binder) and "
@@ -347,6 +489,40 @@ async def list_tools() -> List[Tool]:
              inputSchema={"type": "object", "properties": {
                  "destination_folder": {"type": "string", "description": "Only if the user names another folder. Default: the user's Downloads folder"},
                  "open_file": {"type": "boolean", "description": "Also open the file in Excel (only if the user asks)"}}}),
+        Tool(name="create_rollforward_excel",
+             description=("Season roll-forward (read-only): a pre-filled 'Bulk Binder Creation' Excel for the NEXT tax year of the "
+                          "CURRENTLY SELECTED environment + domain, from every binder of the source year in SurePrep plus this "
+                          "tool's archived Excel files (client email, names). Picks the new year's template, skips clients "
+                          "that already have a binder of that type for the target year, and leaves SSNs out unless asked. It "
+                          "creates NO binders: the user reviews the file and then uses the normal dry run / create steps. "
+                          "Saved in the Downloads folder; never overwrites."),
+             inputSchema={"type": "object", "properties": {
+                 "source_year": {"type": "integer", "description": "Tax year to roll forward from, e.g. 2025"},
+                 "target_year": {"type": "integer", "description": "Default: source_year + 1"},
+                 "binder_type": {"type": "string", "description": "Only this binder type, e.g. 1040"},
+                 "owner_email": {"type": "string", "description": "Only binders of this owner"},
+                 "office": {"type": "string", "description": "Only this office location"},
+                 "include_sensitive": {"type": "boolean", "description": "Also copy SSNs, client password and trust EIN from the archive (only if the user asks)"},
+                 "destination_folder": {"type": "string", "description": "Only if the user names another folder"},
+                 "open_file": {"type": "boolean", "description": "Also open the file in Excel (only if the user asks)"}},
+                 "required": ["source_year"]}),
+        Tool(name="get_worker_install_command",
+             description=("The exact PowerShell command that installs (or restarts) the background worker for THIS installation "
+                          "- also for a one-click (.mcpb) install, whose folder the user cannot easily find. Read-only: it only "
+                          "shows the command; the user runs it."),
+             inputSchema={"type": "object", "properties": {}}),
+        Tool(name="sort_documents",
+             description=("Smart document intake, LOCAL ONLY: for documents in the drop folder that no Excel row picks up (no "
+                          "'<Locator_No>_' prefix), read each PDF's text on this PC and suggest which client (Excel row) it "
+                          "belongs to - by SSN / last 4, trust EIN, locator or name - and a new name '<Locator>_<form> - <name>'. "
+                          "Step 1 previews (nothing renamed, the text is never shown or sent anywhere); step 2 apply_plan_id "
+                          "renames exactly that preview after the user said yes; undo_plan_id renames back. No OCR: scans are "
+                          "listed for sorting by hand."),
+             inputSchema={"type": "object", "properties": {
+                 "folder": {"type": "string", "description": "Default: the drop folder set with set_folder_path"},
+                 "excel_file": {"type": "string", "description": "Default: the bulk Excel in that folder"},
+                 "apply_plan_id": {"type": "string", "description": "Rename exactly this preview - only after the user said yes"},
+                 "undo_plan_id": {"type": "string", "description": "Rename the files of this applied preview back"}}}),
         Tool(name="add_background_job",
              description=("Have the BACKGROUND WORKER watch a folder in the CURRENTLY SELECTED environment - it keeps running when "
                           "Claude Desktop is closed. Same safe pipeline as enable_automation. Several folders can be watched, "
@@ -364,6 +540,35 @@ async def list_tools() -> List[Tool]:
                  "job_id": {"type": "string"},
                  "action": {"type": "string", "enum": ["pause", "resume", "remove"]},
                  "confirm_production": CONFIRM_PROD}, "required": ["job_id", "action"]}),
+        Tool(name="create_dashboard",
+             description=("One-page dashboard (self-contained HTML in the user's Downloads folder, opened in the browser) from "
+                          "this PC's run history - no SurePrep call: new binders per day, binders by environment and domain, "
+                          "time per binder (median/average), what needed attention, latest binders, and estimated time saved "
+                          "when the minutes a binder takes by hand are known. Works without logging in."),
+             inputSchema={"type": "object", "properties": {
+                 "period": {"type": "string", "enum": ["this_month", "last_month", "all"], "description": "Default this_month"},
+                 "days": {"type": "integer", "minimum": 1, "maximum": 3660, "description": "Instead of period: the last N days"},
+                 "environment": {"type": "string", "description": "STAGE, PROD or ALL (default ALL)"},
+                 "domain": {"type": "string", "description": "Only this domain, e.g. ADDITIVE-01 (default all domains)"},
+                 "manual_minutes": {"type": "number", "minimum": 0.5, "maximum": 600,
+                                    "description": "Minutes ONE binder takes by hand in FileRoom, as the user said it. Default: "
+                                                   "SUREPREP_MANUAL_MINUTES_PER_BINDER; without either, no time-saved estimate"},
+                 "include_locators": {"type": "boolean", "description": "Show Locator_No in the latest-binders table (default false)"},
+                 "open_file": {"type": "boolean", "description": "Open it in the browser (default true)"},
+                 "destination_folder": {"type": "string", "description": "Only if the user names another folder"}}}),
+        Tool(name="watch_binder_status",
+             description=("Status-change alerts for the CURRENTLY SELECTED environment + domain, run by the background worker "
+                          "(works with Claude Desktop closed; read-only - nothing is changed in SurePrep). Every check_minutes it "
+                          "reads the status of the binders this tool made there in the last `days` days and sends ONE Teams/email "
+                          "message listing those whose status changed. With digest_time (HH:MM, this PC's time) it also sends the "
+                          "attention briefing once a day. With documents=true it also tells you when new FINAL documents "
+                          "appear (checked hourly per binder). Calling it again for the same environment + domain updates the "
+                          "existing alerts. Needs a remembered login and a notification channel."),
+             inputSchema={"type": "object", "properties": {
+                 "check_minutes": {"type": "integer", "minimum": 5, "maximum": 240, "description": "How often to check (default 15)"},
+                 "digest_time": {"type": "string", "description": "Optional daily briefing time, e.g. 08:30 (24-hour, local)"},
+                 "days": {"type": "integer", "minimum": 1, "maximum": 90, "description": "Watch binders made in the last N days (default 30)"},
+                 "documents": {"type": "boolean", "description": "Also alert when new final documents appear (default: keep current setting, off for new alerts)"}}}),
         Tool(name="export_run_history",
              description="Write an Excel export of run history (one row per binder: environment, status, binder ID, error) for reporting",
              inputSchema={"type": "object", "properties": {
@@ -388,6 +593,14 @@ async def call_tool(name: str, arguments: Any) -> List[TextContent]:
         "create_single_binder": handle_create_single_binder,
         "add_documents_to_binder": handle_add_documents,
         "get_binder_status": handle_binder_status,
+        "get_binder_360": handle_binder_360,
+        "get_attention_briefing": handle_briefing,
+        "get_missing_items": handle_missing_items,
+        "get_final_documents": handle_final_documents,
+        "download_final_documents": handle_download_documents,
+        "print_binder": handle_print_binder,
+        "open_binder": handle_open_binder,
+        "bulk_update_binders": handle_bulk_update,
         "launch_review_wizard": handle_review_wizard,
         "prepare_chat_upload": handle_prepare_chat_upload,
         "create_binders_from_chat": handle_binders_from_chat,
@@ -397,10 +610,15 @@ async def call_tool(name: str, arguments: Any) -> List[TextContent]:
         "get_run_history": handle_history,
         "create_excel_template": handle_template,
         "create_domain_excel": handle_domain_excel,
+        "create_rollforward_excel": handle_rollforward,
+        "get_worker_install_command": handle_worker_command,
+        "sort_documents": handle_sort_documents,
         "add_background_job": handle_add_job,
         "list_background_jobs": handle_list_jobs,
         "update_background_job": handle_update_job,
+        "watch_binder_status": handle_watch_status,
         "export_run_history": handle_export,
+        "create_dashboard": handle_dashboard,
     }
     handler = handlers.get(name)
     if handler is None:
@@ -834,6 +1052,63 @@ async def handle_add_job(args: Dict[str, Any]) -> List[TextContent]:
     )
 
 
+async def handle_watch_status(args: Dict[str, Any]) -> List[TextContent]:
+    from status_watch import parse_digest_time
+
+    try:
+        minutes = max(5, min(240, int(args.get("check_minutes") or 15)))
+        days = max(1, min(90, int(args.get("days") or 30)))
+    except (TypeError, ValueError):
+        return text("❌ check_minutes and days must be whole numbers.")
+    digest = parse_digest_time(args.get("digest_time"))
+    if digest is None:
+        return text(f"❌ '{args.get('digest_time')}' is not a time - use HH:MM, for example 08:30.")
+    if load_credentials(settings.environment, settings.domain, include_session=False) is None:
+        return text(f"❌ No REMEMBERED login for {settings.label} on this computer - the background worker checks without you, "
+                    "so it cannot use a session-only login.\nSay 're-enter credentials' and tick 'Remember on this computer', "
+                    "then ask again.")
+    if job_store.worker_alive() and (problems := _worker_mismatch(job_store.read_status())):
+        return text("❌ The background worker runs with different settings than this server - fix the project .env first:\n- "
+                    + "\n- ".join(problems))
+    existing = next((j for j in job_store.load() if not is_folder_job(j) and j["environment"] == settings.environment
+                     and (j.get("domain") or "").upper() == (settings.domain or "").upper()), None)
+    if existing:
+        # v2.13: asking again updates the alerts instead of refusing (only the options given change).
+        changes: Dict[str, Any] = {}
+        if args.get("check_minutes") not in (None, ""):
+            changes["check_seconds"] = minutes * 60
+        if args.get("days") not in (None, ""):
+            changes["days"] = days
+        if args.get("digest_time") is not None:
+            changes["digest_time"] = digest
+        if args.get("documents") is not None:
+            changes["documents"] = bool(args["documents"])
+        job = job_store.update(existing["id"], **changes) if changes else existing
+        verb = "updated" if changes else "already set up (nothing changed)"
+    else:
+        try:
+            job = job_store.add_watch(settings.environment, settings.domain, minutes * 60, digest, days,
+                                      documents=bool(args.get("documents")))
+        except ValueError as exc:
+            return text(f"⚠️ {exc}. See list_background_jobs (pause, resume or remove it there).")
+        verb = "set up"
+    minutes, days, digest = int(job["check_seconds"]) // 60, int(job.get("days") or 30), job.get("digest_time") or ""
+    channels = notifier.channels()
+    lines = [f"✅ Status alerts {job['id']} {verb} on {env_banner()}",
+             f"🔔 Every {minutes} min the worker reads the status of the binders this tool made here in the last {days} days "
+             "and sends one message listing the ones that changed. The first check only records where each binder stands.",
+             (f"🗓️ Morning digest: the attention briefing once a day, at the first check after {digest}." if digest
+              else "🗓️ No morning digest (add one with digest_time, e.g. 08:30)."),
+             ("📄 New final documents: you get a message when they appear (checked hourly per binder)." if job.get("documents")
+              else "📄 New final documents: not watched (add with documents=true)."),
+             "Read-only: nothing is changed in SurePrep, so no Prod confirmation is needed.",
+             f"Notifications: {', '.join(channels)}" if channels else
+             "⚠️ No Teams, Outlook or email channel is configured, so nothing can be sent yet: run "
+             "scripts\\configure_notifications.py --outlook you@firm.com (your Outlook), or --teams.",
+             _worker_line()]
+    return text("\n".join(lines))
+
+
 async def handle_list_jobs(args: Dict[str, Any]) -> List[TextContent]:
     jobs = job_store.load()
     status = job_store.read_status().get("jobs", {}) if job_store.worker_alive() else {}
@@ -844,8 +1119,22 @@ async def handle_list_jobs(args: Dict[str, Any]) -> List[TextContent]:
         icon = {"prod": "🔴", "stage": "🟢"}.get(job["environment"], "⚪")
         state = "paused" if not job.get("enabled", True) else "active"
         dom = f" / {job['domain']}" if job.get("domain") else ""
-        lines.append(f"• {job['id']}  {icon} {job['environment'].upper()}{dom}  [{state}]  {job['folder']}  (every {job['check_seconds']} s)")
         js = status.get(job["id"])
+        if not is_folder_job(job):
+            digest = f" · morning digest {job['digest_time']}" if job.get("digest_time") else ""
+            digest += " · 📄 new documents" if job.get("documents") else ""
+            lines.append(f"• {job['id']}  {icon} {job['environment'].upper()}{dom}  [{state}]  🔔 status alerts every "
+                         f"{int(job['check_seconds']) // 60} min for binders of the last {job.get('days', 30)} days{digest}")
+            if js:
+                st = js.get("stats") or {}
+                lines.append(f"    last check {js.get('last_check') or '-'} · alert messages {st.get('alerts_sent', 0)} · "
+                             f"digests {st.get('digests_sent', 0)}"
+                             + (f" · document alerts {st.get('document_alerts', 0)}" if job.get("documents") else "")
+                             + ("" if js.get("notifications") else " · ⚠️ no Teams/Outlook/email channel configured"))
+                if js.get("error"):
+                    lines.append(f"    ⚠️ {js['error']}")
+            continue
+        lines.append(f"• {job['id']}  {icon} {job['environment'].upper()}{dom}  [{state}]  {job['folder']}  (every {job['check_seconds']} s)")
         if js:
             st = js.get("stats") or {}
             busy = " · ⏳ run in progress" if js.get("run_in_progress") else ""
@@ -872,7 +1161,7 @@ async def handle_update_job(args: Dict[str, Any]) -> List[TextContent]:
             return text(f"Job {job['id']} is already paused.")
         job_store.update(job["id"], enabled=False)
         return text(f"⏸️ Job {job['id']} paused (the binder in progress, if any, finishes first).")
-    if job["environment"] == "prod" and not args.get("confirm_production"):
+    if job["environment"] == "prod" and is_folder_job(job) and not args.get("confirm_production"):
         return text(f"⛔ Job {job['id']} runs on 🔴 PROD and creates REAL binders. Repeat with confirm_production=true if intended.")
     job_store.update(job["id"], enabled=True)
     return text(f"▶️ Job {job['id']} resumed on {job['environment'].upper()}.\n{_worker_line()}")
@@ -905,6 +1194,51 @@ async def handle_export(args: Dict[str, Any]) -> List[TextContent]:
                 f"{attention} needing attention.\nFile: {target}")
 
 
+async def handle_dashboard(args: Dict[str, Any]) -> List[TextContent]:
+    from config import resolve_environment_name
+
+    env_arg = str(args.get("environment") or "ALL").strip()
+    env = None if env_arg.upper() == "ALL" else resolve_environment_name(env_arg)
+    if env_arg.upper() != "ALL" and env is None:
+        return text(f"❌ Unknown environment '{env_arg}'. Use STAGE, PROD or ALL.")
+    domain = str(args.get("domain") or "").strip().upper()
+    start, end, label = dashboard.period_range(args.get("period"), args.get("days"))
+    binder_rows, run_rows = processor.export_rows(days=None, env=env)
+    if domain:
+        binder_rows = [r for r in binder_rows if str(r.get("Domain") or "").upper() == domain]
+        run_rows = [r for r in run_rows if str(r.get("Domain") or "").upper() == domain]
+    minutes = args.get("manual_minutes")
+    try:
+        minutes = float(minutes) if minutes not in (None, "") else settings.manual_minutes_per_binder
+    except (TypeError, ValueError):
+        return text(f"❌ manual_minutes must be a number of minutes, not '{minutes}'.")
+    if minutes is not None and not 0 < minutes <= 600:
+        return text("❌ manual_minutes must be between 0.5 and 600.")
+    stats = dashboard.compute(binder_rows, run_rows, start, end, label, minutes)
+    scope_label = (env.upper() if env else "all environments") + (f" / {domain}" if domain else "")
+    folder = Path(args["destination_folder"]).expanduser() if args.get("destination_folder") else downloads_folder()
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        pass
+    if not folder.is_dir():
+        return text(f"❌ The folder {folder} does not exist and could not be created - name another folder.")
+    stem = f"SurePrep Binder dashboard - {label.replace(' (so far)', '')} - {datetime.now().strftime('%Y%m%d-%H%M')}"
+    target = folder / f"{stem}.html"
+    n = 2
+    while target.exists():
+        target = folder / f"{stem} ({n}).html"
+        n += 1
+    page = dashboard.render_html(stats, {"scope_label": scope_label, "made": datetime.now().strftime("%Y-%m-%d %H:%M")},
+                                 include_locators=bool(args.get("include_locators")))
+    target.write_text(page, encoding="utf-8")
+    opened = _open_in_default_app(target) if args.get("open_file", True) else False
+    lines = [f"✅ Dashboard for {label} · {scope_label} saved to: {target}" + (" (opened in your browser)" if opened else "")]
+    lines += dashboard.chat_summary(stats)
+    lines.append("Source: this PC's run history only (binders made in FileRoom or on other PCs are not counted).")
+    return text("\n".join(lines))
+
+
 async def handle_template(args: Dict[str, Any]) -> List[TextContent]:
     folder = Path(args["destination_folder"]).expanduser() if args.get("destination_folder") else current_folder()
     if not folder or not folder.is_dir():
@@ -912,18 +1246,6 @@ async def handle_template(args: Dict[str, Any]) -> List[TextContent]:
     target = folder / "Bulk Binder Creation - V7 template.xlsx"
     write_template(target)
     return text(f"✅ Template written: {target}\nRename it to '{settings.excel_file_name}' once filled in.")
-
-
-def _status_date(value: Any) -> str:
-    """'2026-11-23T13:08:27.134Z' -> '2026-11-23 13:08:27 UTC' (left as given when it is not an ISO date)."""
-    if not value:
-        return "-"
-    raw = str(value)
-    try:
-        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-    except ValueError:
-        return raw
-    return parsed.strftime("%Y-%m-%d %H:%M:%S") + (" UTC" if parsed.utcoffset() is not None and not parsed.utcoffset() else "")
 
 
 async def handle_binder_status(args: Dict[str, Any]) -> List[TextContent]:
@@ -968,16 +1290,222 @@ async def handle_binder_status(args: Dict[str, Any]) -> List[TextContent]:
         result = await client.get_status(binder_id)
         who = f"{binder_id}" + (f" {locator}" if locator else "")
         if result.success:
-            status = str(result.data.get("status") or "?")
+            status = str(result.data.get("status") or "unknown")
             counts[status] = counts.get(status, 0) + 1
             status_id = result.data.get("status_id")
-            lines.append(f"• {who}: {status}" + (f" (status {status_id})" if status_id not in (None, "") else "")
-                         + f" · since {_status_date(result.data.get('date'))}")
+            lines.append(f"• {who}: {status}" + (f" (status {status_id})" if status_id not in (None, "") else ""))
         else:
             counts["could not read"] = counts.get("could not read", 0) + 1
             lines.append(f"• {who}: ❌ {result.message}")
     lines.insert(2, "Totals: " + ", ".join(f"{k}={v}" for k, v in sorted(counts.items())))
     return text("\n".join(lines))
+
+
+async def handle_binder_360(args: Dict[str, Any]) -> List[TextContent]:
+    binder_id: Optional[int] = None
+    if args.get("Binder_Id") not in (None, ""):
+        try:
+            binder_id = int(args["Binder_Id"])
+        except (TypeError, ValueError):
+            return text(f"{env_banner()}\n❌ '{args['Binder_Id']}' is not a binder ID.")
+    elif args.get("Locator_No"):
+        entry = processor.latest_binder_for_locator(str(args["Locator_No"]))
+        if not entry:
+            return text(f"{env_banner()}\n❌ No binder for Locator_No '{args['Locator_No']}' in this environment's run history. "
+                        "Give the binder ID instead.")
+        binder_id = int(entry["binder_id"])
+    if not binder_id or binder_id <= 0:
+        return text(f"{env_banner()}\n❌ Which binder? Give its binder ID (or a Locator_No created with this tool).")
+    view = await binder360.gather(client, binder_id, processor.binder_history(binder_id))
+    return text("\n".join([env_banner()] + binder360.render(view)))
+
+
+def _binder_from_args(args: Dict[str, Any]):
+    """(binder_id, error message) from Binder_Id or Locator_No (latest binder for it in this environment's history)."""
+    if args.get("Binder_Id") not in (None, ""):
+        try:
+            value = int(args["Binder_Id"])
+        except (TypeError, ValueError):
+            return None, f"'{args['Binder_Id']}' is not a binder ID."
+        return (value, None) if value > 0 else (None, "Which binder? Give its binder ID (or a Locator_No created with this tool).")
+    if args.get("Locator_No"):
+        entry = processor.latest_binder_for_locator(str(args["Locator_No"]))
+        if not entry:
+            return None, (f"No binder for Locator_No '{args['Locator_No']}' in this environment's run history. "
+                          "Give the binder ID instead.")
+        return int(entry["binder_id"]), None
+    return None, "Which binder? Give its binder ID (or a Locator_No created with this tool)."
+
+
+async def handle_missing_items(args: Dict[str, Any]) -> List[TextContent]:
+    binder_id, error = _binder_from_args(args)
+    if error:
+        return text(f"{env_banner()}\n❌ {error}")
+    view = await missing_items.gather(client, binder_id)
+    return text("\n".join([env_banner()] + missing_items.render(view)))
+
+
+async def _document_list(binder_id: int):
+    result = await client.get_documents(binder_id)
+    if not result.success and str(result.error_code) == final_documents.NO_DOCUMENTS_CODE:
+        return [], None  # SurePrep reports "none yet" as error 1329
+    if not result.success:
+        return None, result.message
+    return final_documents.parse(result.data), None
+
+
+async def handle_final_documents(args: Dict[str, Any]) -> List[TextContent]:
+    binder_id, error = _binder_from_args(args)
+    if error:
+        return text(f"{env_banner()}\n❌ {error}")
+    docs, problem = await _document_list(binder_id)
+    if problem:
+        return text(f"{env_banner()}\n❌ Could not list the final documents of binder {binder_id}: {problem}")
+    status = await client.get_status(binder_id)
+    status_line = (f"Status: {status.data.get('status')} (status {status.data.get('status_id')})" if status.success else "")
+    return text("\n".join([env_banner()] + final_documents.render_list(binder_id, docs, status_line)))
+
+
+async def handle_download_documents(args: Dict[str, Any]) -> List[TextContent]:
+    binder_id, error = _binder_from_args(args)
+    if error:
+        return text(f"{env_banner()}\n❌ {error}")
+    docs, problem = await _document_list(binder_id)
+    if problem:
+        return text(f"{env_banner()}\n❌ Could not list the final documents of binder {binder_id}: {problem}")
+    if not docs:
+        return text("\n".join([env_banner()] + final_documents.render_list(binder_id, docs)))
+    ids = args.get("document_ids") or None
+    if ids is not None and not isinstance(ids, list):
+        ids = [ids]
+    chosen, missing = final_documents.select(docs, ids, bool(args.get("all_versions")))
+    if not chosen:
+        return text(f"{env_banner()}\n❌ Binder {binder_id} has no document with the ID(s) {', '.join(missing)}. "
+                    "Ask for the list first (get_final_documents).")
+    base = Path(args["destination_folder"]).expanduser() if args.get("destination_folder") else downloads_folder()
+    folder = final_documents.target_folder(base, settings.environment, settings.domain, binder_id)
+    report = await final_documents.download(client, binder_id, chosen, folder)
+    report.missing_ids = missing
+    return text("\n".join([env_banner()] + final_documents.render_download(report)))
+
+
+async def handle_print_binder(args: Dict[str, Any]) -> List[TextContent]:
+    binder_id, error = _binder_from_args(args)
+    if error:
+        return text(f"{env_banner()}\n❌ {error}")
+    status = await client.get_status(binder_id)
+    if not status.success:
+        return text(f"{env_banner()}\n❌ Could not read binder {binder_id}: {status.message}. Nothing was printed.")
+    name, status_id = status.data.get("status"), status.data.get("status_id")
+    printable = final_documents.is_printable_status(status_id)
+    if printable is False:
+        return text(f"{env_banner()}\n⛔ Binder {binder_id} is '{name}' (status {status_id}). {final_documents.PRINTABLE_HINT} "
+                    "Nothing was printed - try again when it is verified (\"tell me when my binders change status\" can alert you).")
+    docs, _ = await _document_list(binder_id)
+    have = ("Its current final documents could not be checked." if docs is None else
+            "It already has final documents: "
+            + ", ".join(f"{d.label} v{d.version or '?'}" for d in final_documents.latest_per_type(docs)) + "."
+            if docs else "It has no final documents yet.")
+    if not args.get("confirm"):
+        return text("\n".join([env_banner(),
+                               f"🖨️ Print binder {binder_id}? (preview - nothing was sent)",
+                               f"Status: {name} (status {status_id}). {have}",
+                               "SurePrep will start a print job that makes the final files (SPbinder PDF etc.). It counts against "
+                               "your domain's daily/hourly print limit, which the whole firm shares.",
+                               "Ask the user to confirm printing THIS binder; then call print_binder again with confirm=true"
+                               + (" and confirm_production=true." if settings.is_production else ".")]))
+    if settings.is_production and not args.get("confirm_production"):
+        return text(f"⛔ This server is pointed at {env_banner()}.\nPrinting starts a REAL print job. Repeat with "
+                    "confirm_production=true only after the user confirmed printing this binder in Prod.")
+    result = await client.print_binder(binder_id)
+    if not result.success:
+        hint = (" (the domain's print limit for today/this hour is reached - try later)"
+                if str(result.error_code) in ("1151", "1152", "1153", "1154") else "")
+        unknown = " Check the binder before trying again." if result.outcome_unknown else ""
+        return text(f"{env_banner()}\n❌ SurePrep did not print binder {binder_id}: {result.message}{hint}.{unknown}")
+    logger.info("PrintBinder requested for binder %s", binder_id)
+    return text("\n".join([env_banner(),
+                           f"✅ SurePrep accepted the print job for binder {binder_id}.",
+                           "Making the files usually takes a few minutes. Then ask \"show the final documents for binder "
+                           f"{binder_id}\" or \"download the final documents for binder {binder_id}\".",
+                           "Tip: status alerts with documents=true email you when they appear."]))
+
+
+async def handle_open_binder(args: Dict[str, Any]) -> List[TextContent]:
+    binder_id, error = _binder_from_args(args)
+    if error:
+        return text(f"{env_banner()}\n❌ {error}")
+    email = str(args.get("Email") or os.environ.get("SUREPREP_USER_EMAIL") or os.environ.get("SUREPREP_REVIEWER_EMAIL", "")).strip()
+    if not email:
+        return text(f"{env_banner()}\n❓ Which SurePrep login should open binder {binder_id}? Ask the user for their own SurePrep "
+                    "login email for this environment + domain (or set SUREPREP_USER_EMAIL in .env). Do not guess it.")
+    if not _EMAIL_PATTERN.match(email):
+        return text(f"{env_banner()}\n❌ '{email}' does not look like an email address.")
+    ok, message = await open_binder.open_in_desktop_app(client, binder_id, email, opener=open_binder_fn)
+    if not ok:
+        return text(f"{env_banner()}\n❌ Could not open binder {binder_id}: {message}")
+    return text("\n".join([env_banner(),
+                           f"✅ Binder {binder_id} is opening in the SurePrep desktop app (signed in as {email}).",
+                           "The sign-in file was opened on your PC and is deleted in 2 minutes; it is not shown here. "
+                           "If the app does not appear, look for it on the taskbar."]))
+
+
+def _bulk_journal() -> Path:
+    return settings.data_dir / "bulk_updates.jsonl"
+
+
+async def handle_bulk_update(args: Dict[str, Any]) -> List[TextContent]:
+    login_email = str(args.get("login_email") or os.environ.get("SUREPREP_USER_EMAIL")
+                      or os.environ.get("SUREPREP_REVIEWER_EMAIL", "")).strip() or None
+    if login_email and not _EMAIL_PATTERN.match(login_email):
+        return text(f"{env_banner()}\n❌ '{login_email}' does not look like an email address.")
+    pause = settings.briefing_pause_seconds
+    if args.get("run_plan_id"):
+        plan, problem = bulk_update.take(args["run_plan_id"], settings.environment, settings.domain)
+        if problem:
+            return text(f"{env_banner()}\n❌ {problem}")
+        if not plan.runnable:
+            return text(f"{env_banner()}\n❌ Preview {plan.plan_id} has nothing that can be run.")
+        if settings.is_production and not args.get("confirm_production"):
+            return text(f"⛔ This server is pointed at {env_banner()}.\nThese changes are REAL. Repeat with "
+                        "confirm_production=true only after the user confirmed this preview in Prod.")
+        results = await bulk_update.run_plan(client, plan, plan.login_email, _bulk_journal(), pause=pause)
+        return text("\n".join([env_banner()] + bulk_update.render_results(plan, results)))
+    if args.get("undo_plan_id"):
+        changes, notes = bulk_update.revert_changes(_bulk_journal(), str(args["undo_plan_id"]).strip(),
+                                                    settings.environment, settings.domain)
+        if not changes:
+            return text(f"{env_banner()}\n❌ Nothing to undo: " + "; ".join(notes))
+        plan = await bulk_update.build_plan(client, changes, settings.environment, settings.domain, login_email,
+                                            input_errors=notes, revert_of=str(args["undo_plan_id"]).strip(), pause=pause)
+        return text("\n".join([env_banner()] + bulk_update.render_plan(plan, settings.is_production)))
+    items = args.get("changes") or []
+    if args.get("excel_file"):
+        path = Path(str(args["excel_file"])).expanduser()
+        if not path.is_file() or path.suffix.lower() not in (".xlsx", ".xlsm"):
+            return text(f"{env_banner()}\n❌ '{path}' is not an Excel file on this PC.")
+        try:
+            items = bulk_update.read_excel(path)
+        except Exception as exc:
+            return text(f"{env_banner()}\n❌ Could not read {path.name}: {type(exc).__name__}")
+    if not items:
+        return text(f"{env_banner()}\n❌ Which changes? Give binder, change (status, owner, office or project ID) and new value "
+                    "for each, or an Excel file with the columns Binder_ID, Action, New_Value.")
+    changes, errors = bulk_update.parse_changes(items)
+    plan = await bulk_update.build_plan(client, changes, settings.environment, settings.domain, login_email,
+                                        input_errors=errors, pause=pause)
+    return text("\n".join([env_banner()] + bulk_update.render_plan(plan, settings.is_production)))
+
+
+async def handle_briefing(args: Dict[str, Any]) -> List[TextContent]:
+    try:
+        days = max(1, min(365, int(args.get("days") or 30)))
+        max_binders = max(1, min(100, int(args.get("max_binders") or 40)))
+    except (TypeError, ValueError):
+        return text(f"{env_banner()}\n❌ days and max_binders must be whole numbers.")
+    brief = await briefing.build(client, processor, settings, days=days, max_binders=max_binders,
+                                 pause=settings.briefing_pause_seconds)
+    return text("\n".join([env_banner()] + briefing.render(brief)))
 
 
 _EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
@@ -1222,7 +1750,8 @@ async def handle_domain_excel(args: Dict[str, Any]) -> List[TextContent]:
     info = {"scope": settings.scope, "label": where, "environment": settings.environment, "domain": settings.domain,
             "base_url": settings.profile.base_url, "created_utc": lists.fetched_utc, "server_version": __version__,
             "excel_name": settings.excel_file_name}
-    write_domain_template(target, lists, info)
+    rules = await processor.refresh_domain_rules()  # v2.11: mark what this domain requires (never fatal)
+    write_domain_template(target, lists, info, rules=rules)
     drop = current_folder()
     opened = _open_in_default_app(target) if args.get("open_file") else False
     lines = [env_banner(), f"✅ Excel for {where} downloaded to: {target}" + (" (opened in Excel)" if opened else ""),
@@ -1232,6 +1761,9 @@ async def handle_domain_excel(args: Dict[str, Any]) -> List[TextContent]:
              + (f" ({drop})" if drop else "") + " with the documents, then ask me to process the folder. "
              "The dry run shows each picked name with its ID.",
              f"This file only works while logged in to {where}."]
+    if rules is not None and rules.answered:
+        lines.insert(3, f"🔎 {rules.summary()}." + (" The custom_Field column is marked as required."
+                                                   if rules.custom_field_enabled else ""))
     if lists.skipped:
         lines.insert(3, f"({lists.skipped} lookup entries with an error code or no name were left out.)")
     empty = [w for w, items in (("service types", lists.service_types), ("office locations", lists.offices),
@@ -1239,6 +1771,117 @@ async def handle_domain_excel(args: Dict[str, Any]) -> List[TextContent]:
     if empty:
         lines.insert(3, f"⚠️ SurePrep returned no {', '.join(empty)} for this domain - type those IDs as numbers.")
     return text("\n".join(lines))
+
+
+def _sort_journal() -> Path:
+    return settings.data_dir / "document_sorting.jsonl"
+
+
+async def handle_sort_documents(args: Dict[str, Any]) -> List[TextContent]:
+    if args.get("undo_plan_id"):
+        return text("\n".join(smart_intake.undo(_sort_journal(), str(args["undo_plan_id"]).strip())))
+    if args.get("apply_plan_id"):
+        plan, problem = smart_intake.take(args["apply_plan_id"])
+        if problem:
+            return text(f"❌ {problem}")
+        lock = folder_lock_path(settings.lock_dir, plan.folder)
+        if not try_acquire(lock, purpose=f"sorting documents: {plan.folder}"):
+            owner = lock_owner(lock) or {}
+            return text(f"⏳ This folder is being processed right now ({owner.get('purpose', 'another process')}). "
+                        "Nothing was renamed - try again when it is done.")
+        try:
+            return text("\n".join(smart_intake.apply(plan, _sort_journal())))
+        finally:
+            release(lock)
+    folder = Path(args["folder"]).expanduser() if args.get("folder") else current_folder()
+    if folder is None or not folder.is_dir():
+        return text("❌ Which folder? Set the drop folder first (set_folder_path) or name the folder.")
+    if args.get("excel_file"):
+        excel = Path(args["excel_file"]).expanduser()
+        if not excel.is_absolute():
+            excel = folder / excel
+    else:
+        excel = folder / settings.excel_file_name
+    if not excel.is_file():
+        found = [n for n in excel_files(folder) if not n.lower().startswith(("retry - ",)) and " - results " not in n.lower()]
+        return text(f"❌ No bulk Excel '{excel.name}' in {folder} - the clients to match against come from it."
+                    + (f" Excel files there: {', '.join(found)} (pass excel_file)." if found else ""))
+    try:
+        _, rows = read_rows(excel)
+    except Exception as exc:
+        return text(f"❌ Could not read {excel.name}: {type(exc).__name__}")
+    try:
+        plan = await asyncio.to_thread(smart_intake.build_plan, folder, rows, excel)
+    except RuntimeError as exc:
+        return text(f"❌ {exc}")
+    if not plan.items:
+        return text(f"✅ Every document in {folder} already starts with a locator from {excel.name} - nothing to sort.")
+    return text("\n".join(smart_intake.render_plan(plan)))
+
+
+async def handle_worker_command(args: Dict[str, Any]) -> List[TextContent]:
+    from config import is_bundle_install, settings_env_file
+
+    scripts_dir = PROJECT_ROOT / "scripts"
+    kind = "one-click (.mcpb) install" if is_bundle_install() else "folder install"
+    lines = [f"🛠️ Background worker - {kind} in {PROJECT_ROOT}",
+             "Run this in PowerShell (no admin rights needed):", "",
+             f'powershell -ExecutionPolicy Bypass -File "{scripts_dir / "install_worker.ps1"}"', "",
+             "To stop it before an update:",
+             f'powershell -ExecutionPolicy Bypass -File "{scripts_dir / "uninstall_worker.ps1"}" -StopOnly', "",
+             f"Settings the worker reads (notifications, allowed environments): {settings_env_file()}"]
+    if is_bundle_install():
+        lines += ["A one-click install uses the PC's own Python (pythonw.exe on PATH, same version as the bundle). "
+                  "After Claude Desktop updates the extension, run the install command again.",
+                  f'Outlook alerts: python "{scripts_dir / "configure_notifications.py"}" --outlook you@firm.com']
+    lines.append(_worker_line())
+    return text("\n".join(lines))
+
+
+async def handle_rollforward(args: Dict[str, Any]) -> List[TextContent]:
+    try:
+        source_year = int(args["source_year"])
+        target_year = int(args.get("target_year") or source_year + 1)
+    except (KeyError, TypeError, ValueError):
+        return text(f"{env_banner()}\n❌ Which tax year should be rolled forward? Give it as a number, e.g. 2025.")
+    if not (2000 <= source_year <= 2100) or target_year <= source_year:
+        return text(f"{env_banner()}\n❌ The target year must come after the source year ({source_year} → {target_year}).")
+    folder = Path(args["destination_folder"]).expanduser() if args.get("destination_folder") else downloads_folder()
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        pass
+    if not folder.is_dir():
+        return text(f"{env_banner()}\n❌ The folder {folder} does not exist and could not be created - name another folder.")
+    lists, error = await lookups.fetch_domain_lists(client, settings)
+    if error:
+        return text(f"{env_banner()}\n❌ {error}\nNo file was written.")
+    plan = await roll_forward.build(client, processor, lists, settings.environment, settings.domain, source_year, target_year,
+                                    binder_type=str(args.get("binder_type") or ""), owner_email=str(args.get("owner_email") or ""),
+                                    office=str(args.get("office") or ""), include_sensitive=bool(args.get("include_sensitive")),
+                                    pause=settings.briefing_pause_seconds)
+    if not plan.rows:
+        return text("\n".join([env_banner()] + roll_forward.render(plan, None)
+                               + ["No file was written - there is nothing to roll forward."]))
+    where = settings.label.split(" (")[0]
+    stem = f"Bulk Binder Creation - {settings.environment.upper()} {settings.domain or 'default'} - roll-forward {target_year}"
+    target = _free_name(folder, stem)
+    info = {"scope": settings.scope, "label": where, "environment": settings.environment, "domain": settings.domain,
+            "base_url": settings.profile.base_url, "created_utc": lists.fetched_utc, "server_version": __version__,
+            "excel_name": settings.excel_file_name, "roll_forward": f"{source_year}->{target_year}"}
+    rules = await processor.refresh_domain_rules()
+    guide = [f"Roll-forward {source_year} → {target_year} for {where}: one row per client + binder type of {source_year}.",
+             "Yellow cells are required and still empty. The 'Roll-forward review' sheet says per row what to check.",
+             "Remove rows of clients who are not coming back. Nothing has been created in SurePrep yet."]
+    write_domain_template(target, lists, info, rules=rules, prefill=[r.values for r in plan.rows],
+                          review=roll_forward.review_lines(plan), guide_extra=guide)
+    opened = _open_in_default_app(target) if args.get("open_file") else False
+    lines = roll_forward.render(plan, target)
+    if opened:
+        lines.append("(opened in Excel)")
+    if not args.get("include_sensitive"):
+        lines.append("SSNs, client passwords and trust EINs were not copied (ask for them only if you need them).")
+    return text("\n".join([env_banner()] + lines))
 
 
 # -------------------------------------------------------------------- main

@@ -1,7 +1,8 @@
 """
 Background-job store shared by the MCP server (control panel) and the worker.
 
-  worker/jobs.json     the jobs: one watched folder + the environment the user chose for it
+  worker/jobs.json     the jobs: one watched folder + the environment the user chose for it, or (v2.12,
+                       kind "status_watch") status alerts / morning digest for one environment + domain
   worker/status.json   written by the worker every few seconds (heartbeat + per-job state)
   worker/stop.request  created to ask the worker to finish in-flight binders and exit
 
@@ -20,6 +21,11 @@ from typing import Any, Dict, List, Optional
 from file_lock import locked
 
 HEARTBEAT_STALE_SECONDS = 90
+WATCH_KIND = "status_watch"
+
+
+def is_folder_job(job: Dict[str, Any]) -> bool:
+    return job.get("kind", "folder") == "folder"
 
 
 def _now() -> str:
@@ -56,7 +62,7 @@ class JobStore:
         tmp.replace(self.jobs_file)
 
     def find_by_folder(self, folder: str) -> Optional[Dict[str, Any]]:
-        return next((j for j in self.load() if _same_folder(j["folder"], folder)), None)
+        return next((j for j in self.load() if is_folder_job(j) and _same_folder(j["folder"], folder)), None)
 
     def get(self, job_id: str) -> Optional[Dict[str, Any]]:
         return next((j for j in self.load() if j["id"] == job_id), None)
@@ -64,10 +70,26 @@ class JobStore:
     def add(self, folder: str, environment: str, check_seconds: int, domain: str = "") -> Dict[str, Any]:
         with locked(self._lock, purpose="jobs"):
             jobs = self.load()
-            if any(_same_folder(j["folder"], folder) for j in jobs):
+            if any(is_folder_job(j) and _same_folder(j["folder"], folder) for j in jobs):
                 raise ValueError("A background job already watches this folder")
             job = {"id": uuid.uuid4().hex[:8], "folder": folder, "environment": environment, "domain": domain,
                    "check_seconds": int(check_seconds), "enabled": True, "created_at": _now(), "updated_at": _now()}
+            jobs.append(job)
+            self._save(jobs)
+            return job
+
+    def add_watch(self, environment: str, domain: str, check_seconds: int, digest_time: str = "",
+                  days: int = 30, documents: bool = False) -> Dict[str, Any]:
+        """v2.12: status alerts (and an optional daily digest) for one environment + domain - read-only."""
+        with locked(self._lock, purpose="jobs"):
+            jobs = self.load()
+            if any(not is_folder_job(j) and j["environment"] == environment and
+                   (j.get("domain") or "").upper() == (domain or "").upper() for j in jobs):
+                raise ValueError("Status alerts are already set up for this environment + domain")
+            job = {"id": uuid.uuid4().hex[:8], "kind": WATCH_KIND, "folder": "", "environment": environment,
+                   "domain": domain, "check_seconds": int(check_seconds), "digest_time": digest_time or "",
+                   "days": int(days), "documents": bool(documents), "enabled": True, "created_at": _now(),
+                   "updated_at": _now()}
             jobs.append(job)
             self._save(jobs)
             return job

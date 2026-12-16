@@ -1,0 +1,59 @@
+{
+  "manifest_version": "0.3",
+  "name": "sureprep-binder-assistant",
+  "display_name": "SurePrep Binder Assistant",
+  "version": "{{VERSION}}",
+  "description": "Create, track and update SurePrep binders from Claude (SurePrep V7 API).",
+  "long_description": "Creates SurePrep binders from an Excel file or the chat, checks status, shows what needs attention, delivers final documents, bulk-updates binders and prepares next season's file. You choose Stage or Prod in every chat; logins are typed into a Windows pop-up and kept in Windows Credential Manager, never in the chat or a file.",
+  "author": {"name": "Sushant Sawant"},
+  "repository": {"type": "git", "url": "https://github.com/SushantSawantTR/SureConnect"},
+  "server": {
+    "type": "python",
+    "entry_point": "server/src/mcp_server.py",
+    "mcp_config": {
+      "command": "python",
+      "args": ["${__dirname}/server/src/mcp_server.py"],
+      "env": {
+        "PYTHONPATH": "${__dirname}/server/lib",
+        "SUREPREP_ALLOWED_ENVS": "${user_config.allowed_environments}",
+        "SUREPREP_USER_EMAIL": "${user_config.user_email}",
+        "SUREPREP_DOWNLOAD_DIR": "${user_config.download_folder}",
+        "SUREPREP_CHAT_UPLOAD_DIR": "${user_config.chat_upload_folder}"
+      }
+    }
+  },
+  "user_config": {
+    "allowed_environments": {
+      "type": "string",
+      "title": "SurePrep environments",
+      "description": "Environments offered in chat, comma-separated: stage, prod or stage,prod.",
+      "default": "stage,prod",
+      "required": true
+    },
+    "user_email": {
+      "type": "string",
+      "title": "Your SurePrep login email (optional)",
+      "description": "Used to open binders in SPbinder, the Review Wizard and bulk owner/office changes. Leave empty to be asked.",
+      "required": false
+    },
+    "download_folder": {
+      "type": "directory",
+      "title": "Downloads folder",
+      "description": "Where Excel files, dashboards and final documents are saved.",
+      "default": "${HOME}/Downloads",
+      "required": true
+    },
+    "chat_upload_folder": {
+      "type": "directory",
+      "title": "Folder for documents attached in chat",
+      "description": "Client documents you attach in chat are saved here before upload (outside the extension folder; not a synced folder by default).",
+      "default": "${HOME}/SurePrep Chat Uploads",
+      "required": true
+    }
+  },
+  "compatibility": {
+    "platforms": ["win32"],
+    "runtimes": {"python": ">={{PY}},<{{PY_NEXT}}"}
+  },
+  "keywords": ["sureprep", "binder", "tax", "thomson reuters"]
+}

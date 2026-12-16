@@ -30,18 +30,23 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+# v2.16: one-click (.mcpb) installs ship their Python packages in <root>/lib (no venv).
+_BUNDLED_LIB = Path(__file__).resolve().parent.parent / "lib"
+if _BUNDLED_LIB.is_dir():
+    sys.path.insert(1, str(_BUNDLED_LIB))
 
 from automation_scheduler import AutomationScheduler  # noqa: E402
 from config import Settings, load_settings  # noqa: E402
 from credentials import load_credentials  # noqa: E402
 from file_lock import release, try_acquire  # noqa: E402
-from jobs import JobStore  # noqa: E402
+from jobs import JobStore, is_folder_job  # noqa: E402
 from logging_setup import setup_logging  # noqa: E402
 from notifier import Notifier  # noqa: E402
 from processor import BinderProcessor  # noqa: E402
+from status_watch import StatusWatch  # noqa: E402
 from sureprep_client import SurePrepV7Client  # noqa: E402
 
-__version__ = "2.3.0-v7"
+__version__ = "2.16.0-v7"
 logger = logging.getLogger("sureprep_worker")
 
 
@@ -98,6 +103,69 @@ class JobRunner:
         return data
 
 
+class WatchRunner:
+    """v2.12: status alerts / morning digest for one environment + domain (read-only), same interface as JobRunner."""
+
+    def __init__(self, job: Dict[str, Any], client_factory: Callable[[Settings], SurePrepV7Client],
+                 notifier_factory: Callable[[Settings], Optional[Notifier]]) -> None:
+        self.job = dict(job)
+        self.error: Optional[str] = None
+        self.watch: Optional[StatusWatch] = None
+        self._task: Optional[asyncio.Task] = None
+        self._stop = asyncio.Event()
+        self.settings = load_settings()
+        env = job["environment"]
+        if env not in self.settings.allowed_environments:
+            self.error = f"Environment '{env}' is not enabled on this computer (SUREPREP_ALLOWED_ENVS)."
+            return
+        self.settings.apply_environment(self.settings.profiles[env], job.get("domain", ""))
+        self.client = client_factory(self.settings)
+        self.processor = BinderProcessor(self.client, self.settings)
+        self.watch = StatusWatch(self.job, self.settings, self.client, self.processor, notifier_factory(self.settings))
+
+    def start(self) -> None:
+        if self.watch is None or self.running:
+            return
+        self._stop.clear()
+        self._task = asyncio.get_running_loop().create_task(self._loop())
+
+    async def _loop(self) -> None:
+        interval = max(300, int(self.job.get("check_seconds", 900)))
+        while not self._stop.is_set():
+            try:
+                await self.watch.check_once()
+                self.error = self.watch.last_error
+            except Exception:  # one bad round must not end the watch
+                logger.exception("Status watch %s round failed", self.job["id"])
+                self.error = "The last status check failed - see worker.log"
+            try:
+                await asyncio.wait_for(self._stop.wait(), timeout=interval)
+            except asyncio.TimeoutError:
+                pass
+
+    def stop(self, reason: str) -> None:
+        self._stop.set()
+
+    @property
+    def running(self) -> bool:
+        return bool(self._task and not self._task.done())
+
+    async def close(self, timeout: float = 60) -> None:
+        if self._task:
+            try:
+                await asyncio.wait_for(asyncio.shield(self._task), timeout=timeout)
+            except (asyncio.TimeoutError, Exception):
+                pass
+        if self.watch is not None and not self.running:
+            await self.client.aclose()
+
+    def status(self) -> Dict[str, Any]:
+        data = {"job": self.job, "error": self.error, "run_in_progress": False}
+        if self.watch is not None:
+            data.update(self.watch.status())
+        return data
+
+
 def default_client_factory(settings: Settings) -> SurePrepV7Client:
     env, domain = settings.environment, settings.domain
     # Remembered logins only - nobody is there to answer a login window.
@@ -117,7 +185,7 @@ class Worker:
         self.client_factory = client_factory
         self.notifier_factory = notifier_factory
         self.tick = tick_seconds
-        self.runners: Dict[str, JobRunner] = {}
+        self.runners: Dict[str, Any] = {}  # JobRunner (folder jobs) or WatchRunner (status alerts)
         self.started = datetime.now()
         self._jobs_mtime: Optional[float] = None
 
@@ -133,11 +201,13 @@ class Worker:
                     asyncio.get_running_loop().create_task(runner.close())
         for job_id, job in wanted.items():
             if job_id not in self.runners:
-                runner = JobRunner(job, self.client_factory, self.notifier_factory)
+                runner_class = JobRunner if is_folder_job(job) else WatchRunner
+                runner = runner_class(job, self.client_factory, self.notifier_factory)
                 runner.start()
                 self.runners[job_id] = runner
-                logger.info("Job %s started: %s on %s", job_id, job["folder"], job["environment"].upper())
-            elif not self.runners[job_id].running and self.runners[job_id].error and Path(job["folder"]).is_dir():
+                logger.info("Job %s started: %s on %s", job_id, job["folder"] or "status alerts", job["environment"].upper())
+            elif (is_folder_job(job) and not self.runners[job_id].running and self.runners[job_id].error
+                  and Path(job["folder"]).is_dir()):
                 self.runners[job_id].start()  # folder came back (e.g. OneDrive finished syncing)
 
     def status(self, state: str = "running") -> Dict[str, Any]:

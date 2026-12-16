@@ -22,7 +22,12 @@ $DataDir = Join-Path $env:LOCALAPPDATA "SurePrepBinderMCP"   # must match config
 $Pythonw = Join-Path $Root "venv\Scripts\pythonw.exe"
 $Worker  = Join-Path $Root "src\worker.py"
 
-if (-not (Test-Path $Pythonw)) { throw "Python venv not found at $Pythonw - create it first (see README, section 1)." }
+if (-not (Test-Path $Pythonw) -and (Test-Path (Join-Path $Root "lib"))) {
+  # One-click (.mcpb) install: no venv - packages are in <root>\lib, so the PC's own Python is used.
+  $Found = Get-Command pythonw.exe -ErrorAction SilentlyContinue
+  if ($Found) { $Pythonw = $Found.Source }
+}
+if (-not (Test-Path $Pythonw)) { throw "Python not found at $Pythonw - create the venv first (see README, section 1)." }
 if (-not (Test-Path $Worker))  { throw "Worker not found at $Worker" }
 
 # Works for domain, local and Entra ID (AzureAD\...) accounts.

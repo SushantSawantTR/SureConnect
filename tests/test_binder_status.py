@@ -28,7 +28,7 @@ async def test_status_by_id_by_locator_and_latest_run(tmp_path, monkeypatch, fak
     created = fake_api.next_binder_id
 
     latest = (await srv.call_tool("get_binder_status", {}))[0].text
-    assert f"{created} OK1: In Process (status 4) · since 2026-11-23 13:08:27 UTC" in latest
+    assert f"{created} OK1: In Process (status 4)" in latest and "since" not in latest
     assert "Totals: In Process=1" in latest and "latest run" in latest
 
     by_locator = (await srv.call_tool("get_binder_status", {"Locator_No": "ok1"}))[0].text
